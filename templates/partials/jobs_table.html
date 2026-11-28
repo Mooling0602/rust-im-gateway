@@ -1,0 +1,30 @@
+<div class="table-wrap">
+  <table class="data">
+    <thead>
+      <tr>
+        <th>任务 ID</th>
+        <th>租户</th>
+        <th>账号</th>
+        <th>目标</th>
+        <th>状态</th>
+        <th>尝试</th>
+        <th>创建时间</th>
+        <th>错误</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for job in jobs %}
+      <tr>
+        <td class="mono">{{ job.id }}</td>
+        <td>{{ job.tenant_name }}</td>
+        <td>{{ job.account_name }}</td>
+        <td class="mono truncate" title="{{ job.target }}">{{ job.target }}</td>
+        <td><span class="badge badge-{{ job.badge }}">{{ job.state }}</span></td>
+        <td>{{ job.attempts }}</td>
+        <td class="mono nowrap">{{ job.created_at }}</td>
+        <td class="truncate" title="{{ job.last_error }}">{{ job.last_error }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>

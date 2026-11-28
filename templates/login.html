@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="login-wrap">
+  <div class="card login-card">
+    <h1>管理员登录</h1>
+    <p class="hint">使用 WebUI 管理员账号进入控制台。</p>
+    <form class="stack" method="post" action="/ui/login">
+      <div class="field">
+        <label for="user">用户名</label>
+        <input id="user" name="user" value="{{ prefill_user }}" autocomplete="username" required autofocus>
+      </div>
+      <div class="field">
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+      </div>
+      <button class="btn btn-primary" type="submit">登录</button>
+    </form>
+    <p class="hint">未配置管理员密码时，服务端首次运行会在日志中输出一次性密码；生产环境请配置 <code>admin_password_hash</code>。</p>
+  </div>
+</section>
+{% endblock %}

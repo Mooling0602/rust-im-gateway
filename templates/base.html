@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ ctx.page_title }} · {{ ctx.app_title }}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="/ui">
+    <span class="brand-mark">RIG</span>
+    <span class="brand-sub">{{ ctx.app_title }}</span>
+  </a>
+  {% if ctx.authenticated %}
+  <nav class="nav" aria-label="主导航">
+    <a href="/ui" class="{% if ctx.active == "dashboard" %}active{% endif %}">仪表盘</a>
+    <a href="/ui/accounts" class="{% if ctx.active == "accounts" %}active{% endif %}">账号</a>
+    <a href="/ui/jobs" class="{% if ctx.active == "jobs" %}active{% endif %}">任务</a>
+    <a href="/ui/nodes" class="{% if ctx.active == "nodes" %}active{% endif %}">节点</a>
+    <form class="logout-form" method="post" action="/ui/logout">
+      <input type="hidden" name="csrf" value="{{ ctx.csrf_token }}">
+      <button class="btn btn-ghost" type="submit">退出</button>
+    </form>
+  </nav>
+  {% endif %}
+</header>
+<main class="container">
+  {% match ctx.flash %}
+  {% when Some with (message) %}
+  <div class="flash" role="status">{{ message }}</div>
+  {% when None %}
+  {% endmatch %}
+  {% match ctx.error %}
+  {% when Some with (message) %}
+  <div class="alert alert-error" role="alert">{{ message }}</div>
+  {% when None %}
+  {% endmatch %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="footer">
+  <span>{{ ctx.app_title }} v{{ ctx.version }}</span>
+  {% if ctx.authenticated %}<span>已登录：{{ ctx.admin_user }}</span>{% endif %}
+</footer>
+</body>
+</html>

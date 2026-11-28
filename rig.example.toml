@@ -1,0 +1,40 @@
+[server]
+http_addr = "127.0.0.1:7080"
+grpc_addr = "127.0.0.1:7443"
+
+[database]
+url = "sqlite://data/rig.db?mode=rwc"
+max_connections = 8
+auto_migrate = true
+
+[webui]
+enabled = true
+title = "RIG Console"
+admin_user = "admin"
+# 用 `cargo run -- hash-password '...'` 生成后填入；未配置时启动会生成一次性密码。
+# admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
+session_ttl_secs = 86400
+secure_cookies = false
+
+[gateway]
+# 生产建议用 RIG_MASTER_KEY 环境变量注入 base64 的 32 字节密钥。
+# master_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+master_key_file = "data/master.key"
+# 仅空库初始化时使用；本地脚本可固定 client token，生产不要配置。
+# bootstrap_client_token = "dev-client-token"
+job_ttl_secs = 604800
+dispatch_tick_ms = 250
+max_inflight_per_client = 16
+
+[node]
+id = "node-local"
+# 节点 token 由中心生成并写入 token_file；生产建议用 RIG_NODE_TOKEN 注入。
+# token = "replace-me"
+token_file = "data/node.token"
+center_url = "ws://127.0.0.1:7080/v1/node/connect"
+advertise_addr = "grpc://127.0.0.1:7444"
+platforms = ["mock"]
+
+[logging]
+filter = "info"
+json = false

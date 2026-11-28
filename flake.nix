@@ -1,0 +1,114 @@
+{
+  description = "rust-im-gateway：IM 出口代理（中心 / 节点 / WebUI）";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = {
+    self,
+    nixpkgs,
+    rust-overlay
+  }: let
+    lib = nixpkgs.lib;
+    systems = [
+      "x86_64-linux"
+      "aarch64-linux"
+      "x86_64-darwin"
+      "aarch64-darwin"
+    ];
+
+    # 从 Cargo.toml 读取包名与版本，避免 flake 与 crate 元数据漂移。
+    cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+    inherit (cargoToml.package) name version;
+
+    forAllSystems = lib.genAttrs systems;
+
+    pkgsFor = system:
+      import nixpkgs {
+        inherit system;
+        overlays = [(import rust-overlay)];
+      };
+
+    # 开发环境与构建产物共用 rust-overlay 的 stable 工具链，保证 rustc 与 cargo 版本一致。
+    rustToolchainFor = pkgs: pkgs.rust-bin.stable.latest.default;
+
+    rustPlatformFor = pkgs:
+      pkgs.makeRustPlatform {
+        cargo = rustToolchainFor pkgs;
+        rustc = rustToolchainFor pkgs;
+      };
+  in {
+    packages = forAllSystems (system: let
+      pkgs = pkgsFor system;
+      rustPlatform = rustPlatformFor pkgs;
+    in {
+      default = rustPlatform.buildRustPackage {
+        pname = name;
+        inherit version;
+
+        # 二进制名来自 package.name：Cargo.toml 未声明 [[bin]]，默认目标名即包名。
+        src = ./.;
+        cargoLock.lockFile = ./Cargo.lock;
+
+        buildInputs = [pkgs.sqlite];
+        nativeBuildInputs = [pkgs.pkg-config];
+
+        meta = {
+          description = "IM egress gateway: services use one WebSocket API, the gateway owns upstream channel credentials and sessions";
+          license = [lib.licenses.mit];
+          mainProgram = name;
+          platforms = lib.platforms.linux ++ lib.platforms.darwin;
+        };
+      };
+    });
+
+    apps = forAllSystems (system: {
+      default = {
+        type = "app";
+        program = "${self.packages.${system}.default}/bin/${name}";
+      };
+    });
+
+    devShells = forAllSystems (system: let
+      pkgs = pkgsFor system;
+      rustToolchain = (rustToolchainFor pkgs).override {
+        extensions = ["rust-src" "clippy" "rustfmt"];
+      };
+    in {
+      default = pkgs.mkShell {
+        # cargo/rustc 由上面的工具链提供（default profile）；不再装 nixpkgs cargo，避免两套版本争抢 PATH。
+        packages = [
+          rustToolchain
+          pkgs.sqlite
+          pkgs.pkg-config
+          pkgs.cacert
+          pkgs.just
+        ];
+
+        shellHook = ''
+          export RUST_BACKTRACE=1
+          export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+          mkdir -p data
+          echo ""
+          echo "rust-im-gateway 开发环境（Rust stable，含 clippy/rustfmt/rust-src）"
+          echo "  cargo run -- server                      启动中心服务（默认 127.0.0.1:7080）"
+          echo "  cargo run -- check                       打印解析后的配置"
+          echo "  cargo test                               运行测试"
+          echo "  cargo clippy --all-targets -- -D warnings"
+          echo "  cargo fmt --all --check"
+          echo ""
+        '';
+      };
+    });
+
+    # 让 nix flake check 直接构建发布产物，避免只做结构求值。
+    checks = forAllSystems (system: {
+      default = self.packages.${system}.default;
+    });
+  };
+}

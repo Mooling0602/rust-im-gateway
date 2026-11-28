@@ -1,0 +1,11 @@
+/target
+/.cargo-home
+/data
+/result
+/result-*
+/.direnv
+*.db
+*.db-shm
+*.db-wal
+.env
+*.local.toml

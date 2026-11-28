@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>通道账号</h1>
+    <p class="page-sub">账号归属租户；绑定节点后由 connector 持有上游会话与凭据。</p>
+  </div>
+</div>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>新建账号</h2>
+  </div>
+  {% if !has_tenants %}
+  <p class="empty">还没有租户。先执行 <code>cargo run -- migrate</code>，或向 <code>tenants</code> 表插入租户后再创建账号。</p>
+  {% else %}
+  <form class="form-grid" method="post" action="/ui/accounts">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf_token }}">
+    <div class="field">
+      <label for="tenant_id">租户</label>
+      <select id="tenant_id" name="tenant_id" required>
+        {% for tenant in tenants %}
+        <option value="{{ tenant.id }}" {% if tenant.id == form.tenant_id %}selected{% endif %}>{{ tenant.name }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="platform">平台</label>
+      <input id="platform" name="platform" list="platform-options" value="{{ form.platform }}" placeholder="例如 mock" maxlength="32" required>
+      <datalist id="platform-options">
+        {% for platform in platform_options %}
+        <option value="{{ platform }}"></option>
+        {% endfor %}
+      </datalist>
+    </div>
+    <div class="field">
+      <label for="display_name">显示名称</label>
+      <input id="display_name" name="display_name" value="{{ form.display_name }}" maxlength="64" required>
+    </div>
+    <div class="field field-actions">
+      <button class="btn btn-primary" type="submit">创建账号</button>
+    </div>
+  </form>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>账号列表</h2>
+    <span class="muted">最多显示最近更新的 200 个</span>
+  </div>
+  {% if has_accounts %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>账号</th>
+          <th>租户</th>
+          <th>平台</th>
+          <th>状态</th>
+          <th>持有节点</th>
+          <th>更新时间</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for account in accounts %}
+        <tr>
+          <td>
+            <a class="link" href="/ui/accounts/{{ account.id }}">{{ account.display_name }}</a>
+            <div class="sub mono">{{ account.id }}</div>
+          </td>
+          <td>{{ account.tenant_name }}</td>
+          <td class="mono">{{ account.platform }}</td>
+          <td><span class="badge badge-{{ account.badge }}">{{ account.state }}</span></td>
+          <td class="mono truncate" title="{{ account.owner }}">{{ account.owner }}</td>
+          <td class="mono nowrap">{{ account.updated_at }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">还没有通道账号。</p>
+  {% endif %}
+</section>
+{% endblock %}

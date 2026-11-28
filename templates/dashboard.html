@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>仪表盘</h1>
+    <p class="page-sub">中心运行概览：租户、账号、出口任务与节点。</p>
+  </div>
+</div>
+
+<section class="cards" aria-label="统计">
+  <article class="card stat">
+    <span class="stat-label">租户</span>
+    <span class="stat-value">{{ stats.tenant_count }}</span>
+  </article>
+  <article class="card stat">
+    <span class="stat-label">通道账号</span>
+    <span class="stat-value">{{ stats.account_total }}</span>
+    {% if stats.has_account_states %}
+    <div class="chip-list">
+      {% for item in stats.account_states %}
+      <span class="badge badge-{{ item.badge }}">{{ item.state }} · {{ item.count }}</span>
+      {% endfor %}
+    </div>
+    {% else %}
+    <span class="muted">暂无账号</span>
+    {% endif %}
+  </article>
+  <article class="card stat">
+    <span class="stat-label">出口任务</span>
+    {% if stats.has_job_states %}
+    <div class="chip-list">
+      {% for item in stats.job_states %}
+      <span class="badge badge-{{ item.badge }}">{{ item.state }} · {{ item.count }}</span>
+      {% endfor %}
+    </div>
+    {% else %}
+    <span class="muted">队列为空</span>
+    {% endif %}
+  </article>
+  <article class="card stat">
+    <span class="stat-label">节点在线</span>
+    <span class="stat-value">{{ stats.node_online }}<small class="stat-total"> / {{ stats.node_total }}</small></span>
+  </article>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>最近出口任务</h2>
+    <a class="link" href="/ui/jobs">查看全部</a>
+  </div>
+  {% if has_jobs %}
+  {% include "partials/jobs_table.html" %}
+  {% else %}
+  <p class="empty">暂无出口任务。客户端通过 WebSocket 提交 <code>message.send</code> 后会出现在这里。</p>
+  {% endif %}
+</section>
+{% endblock %}
