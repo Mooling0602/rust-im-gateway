@@ -43,6 +43,7 @@ pub fn router(state: AppState) -> Router {
             get(handlers::accounts_page).post(handlers::accounts_create),
         )
         .route("/ui/accounts/{id}", get(handlers::account_detail))
+        .route("/ui/accounts/{id}/delete", post(handlers::account_delete))
         .route("/ui/jobs", get(handlers::jobs_page))
         .route("/ui/nodes", get(handlers::nodes_page))
         .route("/static/{*path}", get(assets::serve))

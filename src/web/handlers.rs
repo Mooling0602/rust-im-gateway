@@ -62,6 +62,22 @@ pub struct CreateAccountForm {
     pub display_name: Option<String>,
 }
 
+/// 删除账号表单；`confirm` 必须显式为 `1`。
+#[derive(Debug, Deserialize)]
+pub struct DeleteAccountForm {
+    #[serde(default)]
+    pub csrf: Option<String>,
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
+/// 账号列表查询参数。
+#[derive(Debug, Default, Deserialize)]
+pub struct AccountsQuery {
+    #[serde(default)]
+    pub deleted: Option<String>,
+}
+
 /// 登录页查询参数。
 #[derive(Debug, Default, Deserialize)]
 pub struct LoginQuery {
@@ -195,12 +211,14 @@ pub async fn dashboard(
 pub async fn accounts_page(
     State(state): State<AppState>,
     headers: HeaderMap,
+    query: Query<AccountsQuery>,
 ) -> Result<Response, AppError> {
     let Some(session) = require_session(&state, &headers).await? else {
         return Ok(redirect_login());
     };
+    let flash = (query.deleted.as_deref() == Some("1")).then(|| "账号已删除。".to_owned());
     let template =
-        accounts_template(&state, &session, None, None, AccountFormView::default()).await?;
+        accounts_template(&state, &session, flash, None, AccountFormView::default()).await?;
     render(&template)
 }
 
@@ -367,6 +385,54 @@ pub async fn account_detail(
     render(&template)
 }
 
+/// POST /ui/accounts/{id}/delete
+pub async fn account_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    form: Result<Form<DeleteAccountForm>, FormRejection>,
+) -> Result<Response, AppError> {
+    let Some(session) = require_session(&state, &headers).await? else {
+        return Ok(redirect_login());
+    };
+    let Ok(Form(form)) = form else {
+        return Err(AppError::BadRequest("表单格式无效".to_owned()));
+    };
+    if !auth::verify_csrf(&session, form.csrf.as_deref().unwrap_or_default()) {
+        return Err(AppError::Forbidden);
+    }
+    if form.confirm.as_deref() != Some("1") {
+        return Err(AppError::BadRequest("请先勾选确认删除".to_owned()));
+    }
+
+    let row = sqlx::query("SELECT tenant_id, platform, state FROM channel_accounts WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.pool)
+        .await
+        .web()?;
+    let Some(row) = row else {
+        return Err(AppError::NotFound);
+    };
+    let tenant_id: String = row.get("tenant_id");
+    let platform: String = row.get("platform");
+    let state_value: String = row.get("state");
+
+    if !delete_account_data(&state.pool, &id).await? {
+        return Err(AppError::NotFound);
+    }
+    audit(
+        &state,
+        &session.admin_user,
+        "account.delete",
+        Some(&id),
+        Some(format!(
+            "tenant={tenant_id} platform={platform} state={state_value}"
+        )),
+    )
+    .await;
+    Ok(redirect("/ui/accounts?deleted=1"))
+}
+
 /// GET /ui/jobs
 pub async fn jobs_page(
     State(state): State<AppState>,
@@ -524,6 +590,32 @@ async fn audit(
     if let Err(err) = result {
         tracing::warn!(%err, action, "failed to write audit log");
     }
+}
+
+/// 删除账号及其关联的短期投递状态；返回账号是否存在。
+async fn delete_account_data(pool: &sqlx::SqlitePool, account_id: &str) -> Result<bool, AppError> {
+    let mut tx = pool.begin().await.web()?;
+    sqlx::query("DELETE FROM outbound_jobs WHERE account_id = ?")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await
+        .web()?;
+    sqlx::query("DELETE FROM inbound_events WHERE account_id = ?")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await
+        .web()?;
+    let result = sqlx::query("DELETE FROM channel_accounts WHERE id = ?")
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await
+        .web()?;
+    if result.rows_affected() == 0 {
+        tx.rollback().await.web()?;
+        return Ok(false);
+    }
+    tx.commit().await.web()?;
+    Ok(true)
 }
 
 /// 格式化可空毫秒时间戳。
@@ -691,4 +783,97 @@ async fn fetch_accounts(state: &AppState) -> Result<Vec<AccountRow>, AppError> {
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn delete_account_data_removes_related_rows() -> anyhow::Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!().run(&pool).await?;
+
+        let now = now_ms();
+        let tenant_id = Uuid::now_v7().to_string();
+        let account_id = Uuid::now_v7().to_string();
+        let job_id = Uuid::now_v7().to_string();
+        let event_id = Uuid::now_v7().to_string();
+
+        sqlx::query("INSERT INTO tenants (id, name, created_at) VALUES (?, ?, ?)")
+            .bind(&tenant_id)
+            .bind("delete-test")
+            .bind(now)
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO channel_accounts
+             (id, tenant_id, platform, display_name, state, created_at, updated_at)
+             VALUES (?, ?, 'mock', 'delete-test', 'ACTIVE', ?, ?)",
+        )
+        .bind(&account_id)
+        .bind(&tenant_id)
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO outbound_jobs
+             (id, tenant_id, account_id, idempotency_key, target, payload_nonce,
+              payload_ciphertext, state, next_attempt_at, created_at, updated_at, expires_at)
+             VALUES (?, ?, ?, 'test', 'target', ?, ?, 'QUEUED', ?, ?, ?, ?)",
+        )
+        .bind(&job_id)
+        .bind(&tenant_id)
+        .bind(&account_id)
+        .bind(Vec::<u8>::new())
+        .bind(Vec::<u8>::new())
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO inbound_events
+             (id, tenant_id, account_id, seq, payload_nonce, payload_ciphertext, created_at, expires_at)
+             VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+        )
+        .bind(&event_id)
+        .bind(&tenant_id)
+        .bind(&account_id)
+        .bind(Vec::<u8>::new())
+        .bind(Vec::<u8>::new())
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await?;
+
+        assert!(delete_account_data(&pool, &account_id).await?);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM channel_accounts")
+                .fetch_one(&pool)
+                .await?,
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbound_jobs")
+                .fetch_one(&pool)
+                .await?,
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM inbound_events")
+                .fetch_one(&pool)
+                .await?,
+            0
+        );
+        assert!(!delete_account_data(&pool, &account_id).await?);
+        Ok(())
+    }
 }

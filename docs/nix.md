@@ -88,8 +88,8 @@ nix flake show               # 列出各平台的 packages / devShells / apps
 - `nix flake check --no-build`；
 - 在真实仓库执行 `git add -A` 后，`nix flake metadata` 与 `nix flake check --no-build` 通过（Nix 只提示 Git tree dirty，未提交不影响求值）；
 - `nix develop -c rustc --version`、`cargo --version`、`sqlite3 --version`、`just --version`：rustc/cargo 1.100.1，sqlite3 3.54.0，just 1.59.0；
-- 在 `nix develop` 中运行 `cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：12 个单测 + 3 个集成测试全绿；
-- `nix build --print-build-logs`：成功构建 `result`，构建过程执行 `cargo test`（12 + 3 全绿）；
+- 在 `nix develop` 中运行 `cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：13 个单测 + 3 个集成测试全绿；
+- `nix build --print-build-logs`：成功构建 `result`，构建过程执行 `cargo test`（13 + 3 全绿）；
 - `./result/bin/im-gateway --help`、`./result/bin/im-gateway check` 与 `nix run .#default -- check`；
 - 完整 `nix flake check`：`checks.default` 实际构建成功；
 - `nix path-info -r ./result`：运行时闭包不含 openssl。
