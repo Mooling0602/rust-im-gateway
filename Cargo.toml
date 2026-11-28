@@ -7,6 +7,10 @@ rust-version = "1.88"
 description = "IM egress gateway: services use one WebSocket API, the gateway owns upstream channel credentials and sessions."
 license = "MIT"
 
+[[bin]]
+name = "im-gateway"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 argon2 = "0.5"

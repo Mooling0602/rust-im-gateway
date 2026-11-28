@@ -1,7 +1,7 @@
 //! 中心数据面：客户端 WS、节点 WS 与出口任务调度。
 //!
-//! 客户端协议见 `docs/protocol/client-ws-v1alpha1.md`；节点数据面帧由本模块定义，
-//! 节点控制面参考 `docs/protocol/v1alpha1.md`。
+//! 客户端协议见 `docs/protocol/client-ws-v1alpha2.md`；节点数据面帧由本模块定义，
+//! 节点控制面参考 `docs/protocol/v1alpha2.md`。
 
 pub mod client;
 pub mod dispatch;

@@ -20,7 +20,7 @@ pub async fn run_mock(config: Config) -> Result<()> {
         .node
         .token
         .clone()
-        .context("node.token 未配置：请设置 RIG_NODE_TOKEN 或配置文件 node.token")?;
+        .context("node.token 未配置：请设置 IM_GATEWAY_NODE_TOKEN 或配置文件 node.token")?;
 
     loop {
         match run_once(&config, &token).await {

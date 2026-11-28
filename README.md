@@ -4,8 +4,8 @@ IM 出口代理。服务或 PC 客户端通过一条出站 WebSocket 连接中�
 
 - 状态：v0.1 开发中，协议与表结构还会变；当前只接了 mock 通道，真实上游 connector 待选型实现。
 - 架构决策：[ADR 0001](docs/decisions/0001-center-gateway-architecture.md)、[ADR 0002](docs/decisions/0002-egress-proxy-pivot.md)
-- 客户端协议：[client-ws v1alpha1](docs/protocol/client-ws-v1alpha1.md)
-- 节点控制面：[v1alpha1](docs/protocol/v1alpha1.md)（出口代理主场景下大部分延期）
+- 客户端协议：[client-ws v1alpha2](docs/protocol/client-ws-v1alpha2.md)
+- 节点控制面：[v1alpha2](docs/protocol/v1alpha2.md)（出口代理主场景下大部分延期）
 
 ## 架构
 
@@ -22,7 +22,7 @@ IM 出口代理。服务或 PC 客户端通过一条出站 WebSocket 连接中�
 ## 快速开始
 
 ```sh
-# 1. 启动中心（首次会创建 data/rig.db、data/master.key，并打印一次性 bootstrap client token）
+# 1. 启动中心（首次会创建 data/im-gateway.db、data/master.key，并打印一次性 bootstrap client token）
 cargo run -- server
 
 # 2. 打开 WebUI
@@ -33,18 +33,18 @@ cargo run -- server
 cargo run -- mock
 ```
 
-首次启动日志中的 `client_token` 只打印一次；客户端用它连接 `ws://127.0.0.1:7080/v1/connect`。节点 token 会以 0600 权限写入 `data/node.token`，同机 node/mock 自动读取；异机部署用 `RIG_NODE_TOKEN` 注入。
+首次启动日志中的 `client_token` 只打印一次；客户端用它连接 `ws://127.0.0.1:7080/v1/connect`。节点 token 会以 0600 权限写入 `data/node.token`，同机 node/mock 自动读取；异机部署用 `IM_GATEWAY_NODE_TOKEN` 注入。
 
 ## 配置
 
 复制示例并按需修改：
 
 ```sh
-cp rig.example.toml rig.toml
+cp im-gateway.example.toml im-gateway.toml
 cargo run -- check          # 打印解析后的配置
 ```
 
-敏感项优先用环境变量覆盖：`RIG_MASTER_KEY`、`RIG_ADMIN_PASSWORD`、`RIG_ADMIN_PASSWORD_HASH`、`RIG_NODE_TOKEN`、`RIG_DATABASE_URL`。
+敏感项优先用环境变量覆盖：`IM_GATEWAY_MASTER_KEY`、`IM_GATEWAY_ADMIN_PASSWORD`、`IM_GATEWAY_ADMIN_PASSWORD_HASH`、`IM_GATEWAY_NODE_TOKEN`、`IM_GATEWAY_DATABASE_URL`。
 
 生成管理员密码哈希：
 
@@ -64,10 +64,10 @@ cargo run -- migrate
 cargo run -- check
 ```
 
-发送一条测试消息（`RIG_CLIENT_TOKEN` 用首次启动日志里的 bootstrap token，`RIG_ACCOUNT_ID` 可在 WebUI 账号页新建后获取）：
+发送一条测试消息（`IM_GATEWAY_CLIENT_TOKEN` 用首次启动日志里的 bootstrap token，`IM_GATEWAY_ACCOUNT_ID` 可在 WebUI 账号页新建后获取）：
 
 ```sh
-RIG_CLIENT_TOKEN=<token> RIG_ACCOUNT_ID=<account-id> cargo run --example send
+IM_GATEWAY_CLIENT_TOKEN=<token> IM_GATEWAY_ACCOUNT_ID=<account-id> cargo run --example send
 ```
 
 ## Nix

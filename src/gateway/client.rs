@@ -1,6 +1,6 @@
 //! 客户端 WS：鉴权、握手、请求分发与事件推送。
 //!
-//! 帧格式遵循 `docs/protocol/client-ws-v1alpha1.md`。
+//! 帧格式遵循 `docs/protocol/client-ws-v1alpha2.md`。
 
 use axum::{
     extract::{
@@ -21,7 +21,7 @@ use crate::{
 };
 
 /// 本端点支持的客户端子协议。
-const PROTOCOL: &str = "rig.client.v1alpha1";
+const PROTOCOL: &str = "im-gateway.client.v1alpha2";
 /// 单条消息正文上限，与协议一致（64 KiB）。
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// target 最大字符数，与协议一致。
@@ -132,7 +132,7 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                         }
                     }
                     Message::Binary(_) => {
-                        let error = ProtocolError::invalid("binary frames are not used in v1alpha1");
+                        let error = ProtocolError::invalid("binary frames are not used in v1alpha2");
                         if send_protocol_error(&mut sink, None, error).await.is_err() { break; }
                     }
                     Message::Close(_) => break,

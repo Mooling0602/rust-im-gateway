@@ -2,9 +2,9 @@
 //!
 //! 用法：
 //! ```sh
-//! RIG_CLIENT_TOKEN=... RIG_ACCOUNT_ID=... cargo run --example send
+//! IM_GATEWAY_CLIENT_TOKEN=... IM_GATEWAY_ACCOUNT_ID=... cargo run --example send
 //! ```
-//! 可选环境变量：`RIG_URL`、`RIG_TARGET`、`RIG_TEXT`。
+//! 可选环境变量：`IM_GATEWAY_URL`、`IM_GATEWAY_TARGET`、`IM_GATEWAY_TEXT`。
 
 use std::env;
 
@@ -15,11 +15,12 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let url = env::var("RIG_URL").unwrap_or_else(|_| "ws://127.0.0.1:7080/v1/connect".to_owned());
-    let token = env::var("RIG_CLIENT_TOKEN").context("set RIG_CLIENT_TOKEN")?;
-    let account_id = env::var("RIG_ACCOUNT_ID").context("set RIG_ACCOUNT_ID")?;
-    let target = env::var("RIG_TARGET").unwrap_or_else(|_| "smoke-target".to_owned());
-    let text = env::var("RIG_TEXT").unwrap_or_else(|_| "hello from example".to_owned());
+    let url =
+        env::var("IM_GATEWAY_URL").unwrap_or_else(|_| "ws://127.0.0.1:7080/v1/connect".to_owned());
+    let token = env::var("IM_GATEWAY_CLIENT_TOKEN").context("set IM_GATEWAY_CLIENT_TOKEN")?;
+    let account_id = env::var("IM_GATEWAY_ACCOUNT_ID").context("set IM_GATEWAY_ACCOUNT_ID")?;
+    let target = env::var("IM_GATEWAY_TARGET").unwrap_or_else(|_| "smoke-target".to_owned());
+    let text = env::var("IM_GATEWAY_TEXT").unwrap_or_else(|_| "hello from example".to_owned());
 
     let mut request = url.clone().into_client_request()?;
     request.headers_mut().insert(

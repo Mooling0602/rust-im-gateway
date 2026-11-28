@@ -20,7 +20,7 @@ use crate::{
 use super::WebErrorExt;
 
 /// 会话 Cookie 名称。
-const SESSION_COOKIE: &str = "rig_session";
+const SESSION_COOKIE: &str = "im_gateway_session";
 
 /// 未配置管理员密码时的一次性密码；只在首次使用时生成并打印一次。
 static ONE_TIME_PASSWORD: OnceLock<String> = OnceLock::new();

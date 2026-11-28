@@ -13,7 +13,7 @@ rust-im-gateway 是 IM 出口代理：服务或 PC 客户端通过一条出站 W
 - `examples/`：最小客户端示例
 - `migrations/`：SQLite 迁移
 - `templates/`、`static/`：WebUI 模板与静态资源
-- `docs/protocol/`：协议规范，按版本维护（如 v1alpha1）
+- `docs/protocol/`：协议规范，按版本维护（如 v1alpha2）
 - `docs/decisions/`：架构决策记录（ADR）
 - `proto/`：协议源文件；生成物禁止手改
 

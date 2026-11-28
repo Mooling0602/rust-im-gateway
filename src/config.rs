@@ -45,7 +45,7 @@ pub struct DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            url: "sqlite://data/rig.db?mode=rwc".to_owned(),
+            url: "sqlite://data/im-gateway.db?mode=rwc".to_owned(),
             max_connections: 8,
             auto_migrate: true,
         }
@@ -182,46 +182,46 @@ impl Config {
     }
 
     fn apply_env(&mut self) {
-        if let Some(value) = env_str("RIG_HTTP_ADDR") {
+        if let Some(value) = env_str("IM_GATEWAY_HTTP_ADDR") {
             self.server.http_addr = value;
         }
-        if let Some(value) = env_str("RIG_GRPC_ADDR") {
+        if let Some(value) = env_str("IM_GATEWAY_GRPC_ADDR") {
             self.server.grpc_addr = value;
         }
-        if let Some(value) = env_str("RIG_DATABASE_URL") {
+        if let Some(value) = env_str("IM_GATEWAY_DATABASE_URL") {
             self.database.url = value;
         }
-        if let Some(value) = env_str("RIG_ADMIN_USER") {
+        if let Some(value) = env_str("IM_GATEWAY_ADMIN_USER") {
             self.webui.admin_user = value;
         }
-        if let Some(value) = env_str("RIG_ADMIN_PASSWORD") {
+        if let Some(value) = env_str("IM_GATEWAY_ADMIN_PASSWORD") {
             self.webui.admin_password = Some(value);
         }
-        if let Some(value) = env_str("RIG_ADMIN_PASSWORD_HASH") {
+        if let Some(value) = env_str("IM_GATEWAY_ADMIN_PASSWORD_HASH") {
             self.webui.admin_password_hash = Some(value);
         }
-        if let Some(value) = env_str("RIG_MASTER_KEY") {
+        if let Some(value) = env_str("IM_GATEWAY_MASTER_KEY") {
             self.gateway.master_key = Some(value);
         }
-        if let Some(value) = env_str("RIG_CLIENT_TOKEN") {
+        if let Some(value) = env_str("IM_GATEWAY_CLIENT_TOKEN") {
             self.gateway.bootstrap_client_token = Some(value);
         }
-        if let Some(value) = env_str("RIG_MASTER_KEY_FILE") {
+        if let Some(value) = env_str("IM_GATEWAY_MASTER_KEY_FILE") {
             self.gateway.master_key_file = value;
         }
-        if let Some(value) = env_str("RIG_NODE_ID") {
+        if let Some(value) = env_str("IM_GATEWAY_NODE_ID") {
             self.node.id = value;
         }
-        if let Some(value) = env_str("RIG_NODE_TOKEN") {
+        if let Some(value) = env_str("IM_GATEWAY_NODE_TOKEN") {
             self.node.token = Some(value);
         }
-        if let Some(value) = env_str("RIG_CENTER_URL") {
+        if let Some(value) = env_str("IM_GATEWAY_CENTER_URL") {
             self.node.center_url = value;
         }
-        if let Some(value) = env_str("RIG_LOG") {
+        if let Some(value) = env_str("IM_GATEWAY_LOG") {
             self.logging.filter = value;
         }
-        if let Ok(value) = env::var("RIG_LOG_JSON") {
+        if let Ok(value) = env::var("IM_GATEWAY_LOG_JSON") {
             self.logging.json = matches!(value.as_str(), "1" | "true" | "TRUE");
         }
     }

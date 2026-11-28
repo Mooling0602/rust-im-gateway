@@ -52,7 +52,7 @@ pub async fn connect(
     let Some(configured) = state.config.node.token.as_deref() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            "node.token is not configured; set node.token, RIG_NODE_TOKEN or node.token_file",
+            "node.token is not configured; set node.token, IM_GATEWAY_NODE_TOKEN or node.token_file",
         )
             .into_response();
     };

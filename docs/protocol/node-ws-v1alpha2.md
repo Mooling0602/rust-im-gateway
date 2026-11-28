@@ -1,15 +1,15 @@
-# 节点 WS 协议 v1alpha1
+# 节点 WS 协议 v1alpha2
 
 - 状态：草案
 - 日期：2026-11-28
 - 适用：中心 ↔ connector 节点
-- 关联：ADR 0002、`docs/protocol/client-ws-v1alpha1.md`
+- 关联：ADR 0002、`docs/protocol/client-ws-v1alpha2.md`
 
 ## 1. 范围
 
 中心通过一条节点主动拨号的 WebSocket 向 connector 下发出口任务、接收结果与心跳。节点持有上游账号会话；中心只派发已经绑定 lease 的账号任务。
 
-节点控制面的注册、配置、路由、票据仍参考 `docs/protocol/v1alpha1.md`，本规范只覆盖 v0.1 的数据面。
+节点控制面的注册、配置、路由、票据仍参考 `docs/protocol/v1alpha2.md`，本规范只覆盖 v0.1 的数据面。
 
 ## 2. 传输与鉴权
 
@@ -116,3 +116,10 @@
 - 任务 payload 在中心落库时加密；节点内存中只保留执行所需字段，不落盘。
 - 生产建议 mTLS 或每节点独立 token；v0.1 共享静态 token 只适合单机/内网。
 - 节点地址与 token 禁止提交到仓库；示例配置只用假值。
+
+## 7. 变更记录
+
+| 版本 | 日期 | 变更 |
+| --- | --- | --- |
+| v1alpha1 | 2026-11-28 | 初稿：节点 WS 数据面 |
+| v1alpha2 | 2026-11-28 | 统一命名空间为 `im-gateway`，协议版本升级到 v1alpha2 |

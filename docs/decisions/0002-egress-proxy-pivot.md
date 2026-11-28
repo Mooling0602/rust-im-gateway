@@ -36,7 +36,7 @@ ADR 0001 面向 IM 接入：用户连接节点，中心负责路由与票据。�
 
 ### 5. 客户端协议
 
-`wss://<gateway>/v1/connect`，Bearer client token，JSON 帧。`message.send` 必须携带 `idempotency_key`；返回 `accepted` 只代表入队，最终结果通过事件或 `message.status` 查询。协议细节单独维护在 `docs/protocol/client-ws-v1alpha1.md`。
+`wss://<gateway>/v1/connect`，Bearer client token，JSON 帧。`message.send` 必须携带 `idempotency_key`；返回 `accepted` 只代表入队，最终结果通过事件或 `message.status` 查询。协议细节单独维护在 `docs/protocol/client-ws-v1alpha2.md`。
 
 ### 6. WebUI
 
@@ -44,7 +44,7 @@ WebUI 与中心同进程，服务端渲染：Askama 0.16 + rust-embed + 自写 C
 
 ### 7. 旧规范的关系
 
-`docs/protocol/v1alpha1.md` 的节点注册、心跳、配置拉取、WS 推送继续作为节点控制面参考；`user → node` 路由、presence、EdDSA 直连票据、中心内存中继在出口代理主场景中延期，等有明确需求再启用。
+`docs/protocol/v1alpha2.md` 的节点注册、心跳、配置拉取、WS 推送继续作为节点控制面参考；`user → node` 路由、presence、EdDSA 直连票据、中心内存中继在出口代理主场景中延期，等有明确需求再启用。
 
 ### 8. Rust 版本
 

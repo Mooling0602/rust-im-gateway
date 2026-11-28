@@ -1,15 +1,15 @@
-# 协议规范 v1alpha1（控制面）
+# 协议规范 v1alpha2（控制面）
 
-> 注：产品主场景已转为出口代理（ADR 0002）。本规范仅保留节点控制面参考；客户端协议见 [client-ws v1alpha1](client-ws-v1alpha1.md)。
+> 注：产品主场景已转为出口代理（ADR 0002）。本规范仅保留节点控制面参考；客户端协议见 [client-ws v1alpha2](client-ws-v1alpha2.md)。
 
 - 状态：草案，待评审
 - 日期：2026-11-28
-- 协议版本：`v1alpha1`
+- 协议版本：`v1alpha2`
 - 适用：中心网关 ↔ 节点
 
 ## 1. 范围
 
-v1alpha1 定义控制面：节点注册与生命周期、心跳、配置同步、路由查询、直连票据、WebSocket 下行推送、中继降级、错误与重试约定，以及一条最小的跨节点投递契约。
+v1alpha2 定义控制面：节点注册与生命周期、心跳、配置同步、路由查询、直连票据、WebSocket 下行推送、中继降级、错误与重试约定，以及一条最小的跨节点投递契约。
 
 不包含：客户端接入协议、消息信封与序号、离线消息、群聊语义、多中心。这些留给 v1beta1。
 
@@ -40,7 +40,7 @@ v1alpha1 定义控制面：节点注册与生命周期、心跳、配置同步�
 
 ### 4.1 编码与命名
 
-- gRPC 使用 protobuf，包名 `rig.control.v1alpha1`。
+- gRPC 使用 protobuf，包名 `im_gateway.control.v1alpha2`。
 - WebSocket 使用 UTF-8 JSON，字段名统一 `snake_case`。
 - 时间是 Unix 毫秒，类型 `int64`；JWT 标准字段 `iat`、`exp` 例外，使用秒。
 - ID 是 UUIDv7 字符串，36 个字符，小写。
@@ -48,7 +48,7 @@ v1alpha1 定义控制面：节点注册与生命周期、心跳、配置同步�
 
 ### 4.2 版本协商
 
-- 注册请求必须携带 `protocol_version`，当前固定为 `v1alpha1`。
+- 注册请求必须携带 `protocol_version`，当前固定为 `v1alpha2`。
 - 版本不匹配返回 `protocol.version_unsupported`，节点不得降级重试。
 - alpha 阶段允许新增字段与新增枚举值，不允许删除字段或改变既有语义；破坏性变更必须升版本。
 
@@ -106,7 +106,7 @@ v1alpha1 定义控制面：节点注册与生命周期、心跳、配置同步�
 
 ```proto
 syntax = "proto3";
-package rig.control.v1alpha1;
+package im_gateway.control.v1alpha2;
 
 service ControlService {
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
@@ -131,7 +131,7 @@ service ControlService {
 | `request_id` | string | 是 | UUIDv7，幂等键 |
 | `node_id` | string | 是 | 节点稳定标识，UUIDv7，进程重启不变 |
 | `boot_id` | string | 是 | 本次进程启动的 UUIDv7 |
-| `protocol_version` | string | 是 | 固定 `v1alpha1` |
+| `protocol_version` | string | 是 | 固定 `v1alpha2` |
 | `advertise_addr` | string | 是 | 形如 `grpc://10.0.0.5:7444` |
 | `region` | string | 否 | 机房或区域标签 |
 | `labels` | map<string,string> | 否 | 运维标签，最大 32 对 |
@@ -243,7 +243,7 @@ service ControlService {
 
 - 地址：`wss://<center>:7080/v1/node/events?node_id=<id>&session_id=<id>`。
 - 鉴权头：`Authorization: Bearer <node_token>`，禁止把 token 放在查询参数。
-- 子协议：`rig.events.v1alpha1`。
+- 子协议：`im-gateway.events.v1alpha2`。
 - 连接建立后中心立即发送 `hello` 帧；30 秒内未完成鉴权绑定则断开。
 
 ### 7.2 帧格式
@@ -338,7 +338,7 @@ JWT，头部 `{"alg":"EdDSA","kid":"<kid>","typ":"JWT"}`。
 
 | 声明 | 含义 |
 | --- | --- |
-| `iss` | 固定 `rig-center` |
+| `iss` | 固定 `im-gateway` |
 | `sub` | 源节点 `node_id` |
 | `aud` | 目标节点 `node_id` |
 | `uid` | 用户 ID |
@@ -346,7 +346,7 @@ JWT，头部 `{"alg":"EdDSA","kid":"<kid>","typ":"JWT"}`。
 | `iat` | 签发时间，秒 |
 | `exp` | 过期时间，秒，默认 `iat + 30` |
 | `epoch` | 签发时的路由纪元 |
-| `ver` | 协议版本 `v1alpha1` |
+| `ver` | 协议版本 `v1alpha2` |
 
 ### 9.2 签发
 
@@ -397,9 +397,9 @@ JWT，头部 `{"alg":"EdDSA","kid":"<kid>","typ":"JWT"}`。
 
 gRPC 使用状态码加 trailer：
 
-- `rig-error-code`：应用错误码。
-- `rig-retryable`：`true` 或 `false`。
-- `rig-retry-after-ms`：建议退避时间，可选。
+- `im-gateway-error-code`：应用错误码。
+- `im-gateway-retryable`：`true` 或 `false`。
+- `im-gateway-retry-after-ms`：建议退避时间，可选。
 
 | 错误码 | gRPC 状态 | 可重试 | 说明 |
 | --- | --- | --- | --- |
@@ -478,23 +478,23 @@ gRPC 使用状态码加 trailer：
 
 中心至少暴露以下指标：
 
-- `rig_nodes{state}`：各状态节点数。
-- `rig_node_last_seen_seconds{node_id}`：最近心跳距今秒数。
-- `rig_routes_dynamic{node_id}`：动态路由条目数。
-- `rig_tickets_issued_total{result}`、`rig_tickets_verify_failed_total{reason}`。
-- `rig_relay_enqueued_total`、`rig_relay_dropped_total{reason}`、`rig_relay_queue_depth{node_id}`。
-- `rig_ws_connections{node_id}`、`rig_ws_send_queue_depth{node_id}`、`rig_ws_reconnects_total`。
-- `rig_grpc_requests_total{method,code}`、`rig_grpc_latency_seconds{method}`。
+- `im_gateway_nodes{state}`：各状态节点数。
+- `im_gateway_node_last_seen_seconds{node_id}`：最近心跳距今秒数。
+- `im_gateway_routes_dynamic{node_id}`：动态路由条目数。
+- `im_gateway_tickets_issued_total{result}`、`im_gateway_tickets_verify_failed_total{reason}`。
+- `im_gateway_relay_enqueued_total`、`im_gateway_relay_dropped_total{reason}`、`im_gateway_relay_queue_depth{node_id}`。
+- `im_gateway_ws_connections{node_id}`、`im_gateway_ws_send_queue_depth{node_id}`、`im_gateway_ws_reconnects_total`。
+- `im_gateway_grpc_requests_total{method,code}`、`im_gateway_grpc_latency_seconds{method}`。
 
 日志统一结构化 JSON，包含 `request_id`、`node_id`、`session_id`、`method`、`code`、`latency_ms`；敏感字段脱敏。
 
 ## 16. 最小直连投递契约
 
-v1alpha1 只定义信封转发的传输层契约，不定义消息语义；消息 ID、类型、顺序、ACK 在 v1beta1 定义。
+v1alpha2 只定义信封转发的传输层契约，不定义消息语义；消息 ID、类型、顺序、ACK 在 v1beta1 定义。
 
 ```proto
 syntax = "proto3";
-package rig.data.v1alpha1;
+package im_gateway.data.v1alpha2;
 
 service PeerService {
   rpc Deliver(DeliverRequest) returns (DeliverResponse);
@@ -517,7 +517,7 @@ service PeerService {
 ## 17. 未决问题
 
 1. 单节点在线用户超过 5 万时，presence 刷新与全量对账的批量策略是否需要改成分片或摘要。
-2. 最小直连投递契约放在 v1alpha1 是否过早，是否整体推迟到 v1beta1。
+2. 最小直连投递契约放在 v1alpha2 是否过早，是否整体推迟到 v1beta1。
 3. 中继 envelope 是否需要节点间端到端加密，以及密钥轮换方案。
 4. 多中心、跨区域路由与票据互认。
 5. 客户端接入协议与消息信封格式。
@@ -528,3 +528,4 @@ service PeerService {
 | 版本 | 日期 | 变更 |
 | --- | --- | --- |
 | v1alpha1 | 2026-11-28 | 初稿：控制面、路由、票据、WS 推送、中继、错误码、最小投递契约 |
+| v1alpha2 | 2026-11-28 | 统一命名空间为 `im-gateway`，protobuf 包、JWT issuer、HTTP 头与指标名同步更新 |

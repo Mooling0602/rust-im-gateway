@@ -104,7 +104,7 @@ async fn seed_defaults(pool: &SqlitePool, bootstrap_token: Option<&str>) -> Resu
             _ => {
                 let mut random = [0u8; 32];
                 getrandom::fill(&mut random).map_err(|err| anyhow::anyhow!("getrandom: {err}"))?;
-                format!("rig_{}", URL_SAFE_NO_PAD.encode(random))
+                format!("im_gateway_{}", URL_SAFE_NO_PAD.encode(random))
             }
         };
         let token_id = Uuid::now_v7().to_string();

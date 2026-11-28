@@ -22,9 +22,10 @@
       "aarch64-darwin"
     ];
 
-    # 从 Cargo.toml 读取包名与版本，避免 flake 与 crate 元数据漂移。
+    # 从 Cargo.toml 读取包名、版本与二进制名，避免 flake 与 crate 元数据漂移。
     cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
     inherit (cargoToml.package) name version;
+    binName = (builtins.head cargoToml.bin).name;
 
     forAllSystems = lib.genAttrs systems;
 
@@ -51,7 +52,7 @@
         pname = name;
         inherit version;
 
-        # 二进制名来自 package.name：Cargo.toml 未声明 [[bin]]，默认目标名即包名。
+        # 二进制名来自 Cargo.toml 的 [[bin]]，与 package.name（pname）解耦。
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
 
@@ -61,7 +62,7 @@
         meta = {
           description = "IM egress gateway: services use one WebSocket API, the gateway owns upstream channel credentials and sessions";
           license = [lib.licenses.mit];
-          mainProgram = name;
+          mainProgram = binName;
           platforms = lib.platforms.linux ++ lib.platforms.darwin;
         };
       };
@@ -70,7 +71,7 @@
     apps = forAllSystems (system: {
       default = {
         type = "app";
-        program = "${self.packages.${system}.default}/bin/${name}";
+        program = "${self.packages.${system}.default}/bin/${binName}";
       };
     });
 

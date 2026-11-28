@@ -1,9 +1,9 @@
-# 客户端 WS 协议 v1alpha1
+# 客户端 WS 协议 v1alpha2
 
 - 状态：草案
 - 日期：2026-11-28
 - 适用：服务/PC 客户端 ↔ 中心网关
-- 关联：ADR 0002、`docs/protocol/v1alpha1.md`（节点控制面）
+- 关联：ADR 0002、`docs/protocol/v1alpha2.md`（节点控制面）
 
 ## 1. 范围
 
@@ -15,8 +15,8 @@
 
 - 地址：`wss://<gateway>/v1/connect`
 - 鉴权：HTTP 头 `Authorization: Bearer <client_token>`，禁止把 token 放进查询参数。
-- 子协议：`rig.client.v1alpha1`
-- 帧：UTF-8 JSON 文本帧；二进制帧保留，v1alpha1 不使用。
+- 子协议：`im-gateway.client.v1alpha2`
+- 帧：UTF-8 JSON 文本帧；二进制帧保留，v1alpha2 不使用。
 - token 由中心签发，服务端只存 SHA-256 摘要；吊销后连接在下一次请求或心跳时关闭。
 - 生产必须 TLS 1.2 以上；明文只允许 loopback 调试。
 
@@ -57,7 +57,7 @@
   "type": "hello_ok",
   "payload": {
     "session_id": "01932f6a-...",
-    "protocol": "rig.client.v1alpha1",
+    "protocol": "im-gateway.client.v1alpha2",
     "server_time": 1790000000000,
     "heartbeat_interval_ms": 15000,
     "max_inflight": 16,
@@ -108,7 +108,7 @@
 | --- | --- | --- |
 | `account_id` | 是 | 必须是该客户端租户下的账号 |
 | `target` | 是 | 平台内的会话或用户标识，最长 512 字符 |
-| `content.text` | 是 | v1alpha1 只支持文本，最大 64 KiB |
+| `content.text` | 是 | v1alpha2 只支持文本，最大 64 KiB |
 | `idempotency_key` | 是 | 租户内唯一；相同键重试返回同一个 `job_id` |
 | `ttl_secs` | 否 | 任务保留时间，默认取服务端 `gateway.job_ttl_secs`（默认 604800），上限同配置 |
 
@@ -216,6 +216,7 @@
 | 版本 | 日期 | 变更 |
 | --- | --- | --- |
 | v1alpha1 | 2026-11-28 | 初稿：握手、消息、账号、登录、事件、错误码、投递语义 |
+| v1alpha2 | 2026-11-28 | 统一命名空间为 `im-gateway`，子协议升级为 `im-gateway.client.v1alpha2` |
 
 ## 11. v0.1 实现范围
 

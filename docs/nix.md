@@ -13,7 +13,7 @@ flake 支持 `x86_64-linux`、`aarch64-linux`、`x86_64-darwin`、`aarch64-darwi
 | `apps.<system>.default` | `nix run` 直接启动中心 `server` |
 | `checks.<system>.default` | 与 `packages.<system>.default` 相同，供 `nix flake check` 构建 |
 
-`pname`、`version` 与二进制名从 `Cargo.toml` 读取：crate 没有显式 `[[bin]]`，默认二进制名等于包名 `rust-im-gateway`，所以产物在 `result/bin/rust-im-gateway`。开发环境与构建产物使用同一 rust-overlay stable 版本（开发环境额外挂 clippy/rustfmt/rust-src），不会出现两套 `rustc`/`cargo` 版本。
+`pname`、`version` 与二进制名从 `Cargo.toml` 读取：包名是 `rust-im-gateway`，`[[bin]]` 显式声明二进制名为 `im-gateway`，所以产物在 `result/bin/im-gateway`。开发环境与构建产物使用同一 rust-overlay stable 版本（开发环境额外挂 clippy/rustfmt/rust-src），不会出现两套 `rustc`/`cargo` 版本。
 
 ## 前置条件
 
@@ -48,7 +48,7 @@ cargo run -- server
 cargo run -- check
 ```
 
-默认读取仓库根目录的 `rig.toml`（不存在时用内置默认值），SQLite 数据库默认 `data/rig.db`、主密钥默认 `data/master.key`；可用 `RIG_CONFIG`、`RIG_DATABASE_URL`、`RIG_HTTP_ADDR` 等环境变量覆盖，完整列表见 [README](../README.md)。
+默认读取仓库根目录的 `im-gateway.toml`（不存在时用内置默认值），SQLite 数据库默认 `data/im-gateway.db`、主密钥默认 `data/master.key`；可用 `IM_GATEWAY_CONFIG`、`IM_GATEWAY_DATABASE_URL`、`IM_GATEWAY_HTTP_ADDR` 等环境变量覆盖，完整列表见 [README](../README.md)。
 
 ## 构建与运行
 
@@ -56,8 +56,8 @@ cargo run -- check
 nix build                 # 等价于 nix build .#default，生成 ./result
 nix build --no-link       # 不生成仓库根目录的 result 软链
 
-./result/bin/rust-im-gateway --help
-./result/bin/rust-im-gateway check   # 打印解析后的配置，不监听端口
+./result/bin/im-gateway --help
+./result/bin/im-gateway check   # 打印解析后的配置，不监听端口
 
 nix run .#default -- check           # 用 apps.default 运行打包产物
 nix run .#default -- server          # 启动中心，默认监听 127.0.0.1:7080
@@ -88,9 +88,9 @@ nix flake show               # 列出各平台的 packages / devShells / apps
 - `nix flake check --no-build`；
 - 在真实仓库执行 `git add -A` 后，`nix flake metadata` 与 `nix flake check --no-build` 通过（Nix 只提示 Git tree dirty，未提交不影响求值）；
 - `nix develop -c rustc --version`、`cargo --version`、`sqlite3 --version`、`just --version`：rustc/cargo 1.100.1，sqlite3 3.54.0，just 1.59.0；
-- 在 `nix develop` 中运行 `cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：7 个单测 + 3 个集成测试全绿；
-- `nix build --print-build-logs`：成功构建 `result`，构建过程执行 `cargo test`（7 + 3 全绿）；
-- `./result/bin/rust-im-gateway --help`、`./result/bin/rust-im-gateway check` 与 `nix run .#default -- check`；
+- 在 `nix develop` 中运行 `cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：12 个单测 + 3 个集成测试全绿；
+- `nix build --print-build-logs`：成功构建 `result`，构建过程执行 `cargo test`（12 + 3 全绿）；
+- `./result/bin/im-gateway --help`、`./result/bin/im-gateway check` 与 `nix run .#default -- check`；
 - 完整 `nix flake check`：`checks.default` 实际构建成功；
 - `nix path-info -r ./result`：运行时闭包不含 openssl。
 
@@ -123,8 +123,8 @@ nix develop -c bash -c 'cargo fmt --all --check && cargo clippy --all-targets --
 
 # 4. 构建与运行
 nix build --print-build-logs
-./result/bin/rust-im-gateway --help
-./result/bin/rust-im-gateway check
+./result/bin/im-gateway --help
+./result/bin/im-gateway check
 nix run .#default -- check
 
 # 5. 确认运行时闭包不含 openssl
