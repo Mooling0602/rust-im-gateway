@@ -1,4 +1,4 @@
-/* RIG Console —— 自绘管理台样式，不依赖 CDN、外部字体或 Node 构建链。 */
+/* rust-im-gateway —— 自绘管理台样式，不依赖 CDN、外部字体或 Node 构建链。 */
 
 :root {
   color-scheme: light dark;
@@ -130,12 +130,6 @@ code {
   font-weight: 800;
   letter-spacing: 0.06em;
   font-size: 13px;
-}
-
-.brand-sub {
-  font-weight: 600;
-  font-size: 15px;
-  color: var(--text-muted);
 }
 
 .nav {
@@ -623,10 +617,6 @@ select:focus {
 
   .topbar {
     padding: 10px 16px;
-  }
-
-  .brand-sub {
-    display: none;
   }
 
   .nav a {

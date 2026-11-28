@@ -190,6 +190,9 @@ pub fn clear_session_cookie(webui: &WebUiConfig) -> String {
 }
 
 /// 校验登录表单的 Origin 是否与 Host 同源；缺少 Origin 时放行（非浏览器客户端）。
+///
+/// Android WebView 提交表单时可能把 Origin 设为 `null`。仅当 Host 本身是
+/// loopback 时接受这种请求；其他主机仍按同源校验拒绝，避免放开公网场景。
 pub fn same_origin(headers: &HeaderMap) -> bool {
     let Some(origin) = headers
         .get(header::ORIGIN)
@@ -203,6 +206,9 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
     else {
         return true;
     };
+    if origin.eq_ignore_ascii_case("null") {
+        return host_is_loopback(host);
+    }
     let authority = origin
         .split_once("://")
         .map(|(_, rest)| rest)
@@ -211,6 +217,32 @@ pub fn same_origin(headers: &HeaderMap) -> bool {
         .next()
         .unwrap_or_default();
     authority.eq_ignore_ascii_case(host)
+}
+
+/// 判断 Host 头是否是 loopback 地址，允许带端口。
+fn host_is_loopback(host: &str) -> bool {
+    let host = host.trim();
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if let Some(port) = suffix.strip_prefix(':') {
+            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+        } else if !suffix.is_empty() {
+            return false;
+        }
+        format!("[{addr}]")
+    } else if let Some((name, port)) = host.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        name.to_owned()
+    } else {
+        host.to_owned()
+    };
+    hostname == "127.0.0.1" || hostname.eq_ignore_ascii_case("localhost") || hostname == "[::1]"
 }
 
 /// 从 Cookie 请求头中读取指定名称的值。
@@ -256,4 +288,60 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers(origin: Option<&'static str>, host: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(origin) = origin {
+            headers.insert(header::ORIGIN, HeaderValue::from_static(origin));
+        }
+        headers.insert(header::HOST, HeaderValue::from_static(host));
+        headers
+    }
+
+    #[test]
+    fn accepts_null_origin_from_loopback_webview() {
+        for host in [
+            "127.0.0.1:7081",
+            "localhost:7081",
+            "[::1]:7081",
+            "127.0.0.1",
+        ] {
+            assert!(same_origin(&headers(Some("null"), host)), "{host}");
+        }
+    }
+
+    #[test]
+    fn rejects_null_origin_from_non_loopback_host() {
+        for host in ["192.168.1.10:7081", "example.com", "127.0.0.1.example.com"] {
+            assert!(!same_origin(&headers(Some("null"), host)), "{host}");
+        }
+    }
+
+    #[test]
+    fn rejects_null_origin_with_invalid_host_port() {
+        assert!(!same_origin(&headers(Some("null"), "127.0.0.1:abc")));
+    }
+
+    #[test]
+    fn still_requires_origin_host_match() {
+        assert!(same_origin(&headers(
+            Some("http://127.0.0.1:7081"),
+            "127.0.0.1:7081"
+        )));
+        assert!(!same_origin(&headers(
+            Some("http://localhost:7081"),
+            "127.0.0.1:7081"
+        )));
+    }
+
+    #[test]
+    fn missing_origin_is_allowed() {
+        assert!(same_origin(&headers(None, "127.0.0.1:7081")));
+    }
 }

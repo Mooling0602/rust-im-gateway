@@ -89,6 +89,7 @@ RIG_CLIENT_TOKEN=<token> RIG_ACCOUNT_ID=<account-id> cargo run --example send
 - 生产必须 TLS；上游凭据与任务 payload 使用 XChaCha20-Poly1305 信封加密。
 - 管理员密码用 Argon2id；客户端 token 只存 SHA-256 摘要。
 - 禁止把真实 token、密钥、节点地址提交到仓库；示例配置只用假值。
+- WebUI 同源校验只对 loopback Host 兼容 Android WebView 的 `Origin: null`；其他 Origin 仍拒绝。
 - 单点上游账号故障切换可能需要重新扫码，产品不承诺无感切换。
 
 ## 许可

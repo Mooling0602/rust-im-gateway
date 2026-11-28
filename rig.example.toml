@@ -9,7 +9,7 @@ auto_migrate = true
 
 [webui]
 enabled = true
-title = "RIG Console"
+title = "rust-im-gateway"
 admin_user = "admin"
 # 用 `cargo run -- hash-password '...'` 生成后填入；未配置时启动会生成一次性密码。
 # admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."

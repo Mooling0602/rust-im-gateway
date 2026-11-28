@@ -108,6 +108,11 @@ pub async fn login_submit(
         return Ok(redirect("/ui"));
     }
     if !auth::same_origin(&headers) {
+        tracing::warn!(
+            origin = ?headers.get(header::ORIGIN),
+            host = ?headers.get(header::HOST),
+            "webui login origin mismatch"
+        );
         return Err(AppError::Forbidden);
     }
 

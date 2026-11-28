@@ -70,7 +70,7 @@ impl Default for WebUiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            title: "RIG Console".to_owned(),
+            title: "rust-im-gateway".to_owned(),
             admin_user: "admin".to_owned(),
             admin_password: None,
             admin_password_hash: None,
