@@ -3,27 +3,18 @@
 <div class="page-head">
   <div>
     <h1>仪表盘</h1>
-    <p class="page-sub">中心运行概览：租户、账号、出口任务与节点。</p>
+    <p class="page-sub">网关运行概览：上游通道、出口任务与投递状态。</p>
   </div>
 </div>
 
 <section class="cards" aria-label="统计">
   <article class="card stat">
-    <span class="stat-label">租户</span>
-    <span class="stat-value">{{ stats.tenant_count }}</span>
+    <span class="stat-label">已配置通道</span>
+    <span class="stat-value">{{ stats.channel_total }}</span>
   </article>
   <article class="card stat">
-    <span class="stat-label">通道账号</span>
-    <span class="stat-value">{{ stats.account_total }}</span>
-    {% if stats.has_account_states %}
-    <div class="chip-list">
-      {% for item in stats.account_states %}
-      <span class="badge badge-{{ item.badge }}">{{ item.state }} · {{ item.count }}</span>
-      {% endfor %}
-    </div>
-    {% else %}
-    <span class="muted">暂无账号</span>
-    {% endif %}
+    <span class="stat-label">在线通道</span>
+    <span class="stat-value">{{ stats.channel_online }}<small class="stat-total"> / {{ stats.channel_total }}</small></span>
   </article>
   <article class="card stat">
     <span class="stat-label">出口任务</span>
@@ -37,10 +28,43 @@
     <span class="muted">队列为空</span>
     {% endif %}
   </article>
-  <article class="card stat">
-    <span class="stat-label">节点在线</span>
-    <span class="stat-value">{{ stats.node_online }}<small class="stat-total"> / {{ stats.node_total }}</small></span>
-  </article>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>上游通道</h2>
+    <span class="muted">通道来自配置文件，修改后需重启网关</span>
+  </div>
+  {% if has_channels %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>平台</th>
+          <th>账号</th>
+          <th>显示名称</th>
+          <th>状态</th>
+          <th>连接时间</th>
+          <th>最后活跃</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for channel in channels %}
+        <tr>
+          <td class="mono">{{ channel.platform }}</td>
+          <td class="mono">{{ channel.account }}</td>
+          <td>{{ channel.display_name }}</td>
+          <td><span class="badge badge-{{ channel.badge }}">{{ channel.state }}</span></td>
+          <td class="mono nowrap">{{ channel.connected_at }}</td>
+          <td class="mono nowrap">{{ channel.last_seen_at }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">还没有配置上游通道。请在配置文件的 <code>[[channels]]</code> 中添加。</p>
+  {% endif %}
 </section>
 
 <section class="panel">

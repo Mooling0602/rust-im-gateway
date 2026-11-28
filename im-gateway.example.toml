@@ -1,6 +1,5 @@
 [server]
 http_addr = "127.0.0.1:7080"
-grpc_addr = "127.0.0.1:7443"
 
 [database]
 url = "sqlite://data/im-gateway.db?mode=rwc"
@@ -26,14 +25,21 @@ job_ttl_secs = 604800
 dispatch_tick_ms = 250
 max_inflight_per_client = 16
 
-[node]
-id = "node-local"
-# 节点 token 由中心生成并写入 token_file；生产建议用 IM_GATEWAY_NODE_TOKEN 注入。
-# token = "replace-me"
-token_file = "data/node.token"
-center_url = "ws://127.0.0.1:7080/v1/node/connect"
-advertise_addr = "grpc://127.0.0.1:7444"
-platforms = ["mock"]
+# 网关进程内直接连接的上游通道；一个 [[channels]] 对应一个上游账号。
+# 当前只内置 mock；真实 adapter 待实现。修改后重启网关生效。
+[[channels]]
+platform = "mock"
+account = "mock-a"
+display_name = "Mock A"
+adapter = "mock"
+enabled = true
+
+[[channels]]
+platform = "mock"
+account = "mock-b"
+display_name = "Mock B"
+adapter = "mock"
+enabled = true
 
 [logging]
 filter = "info"

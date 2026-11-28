@@ -3,7 +3,7 @@
     <thead>
       <tr>
         <th>任务 ID</th>
-        <th>租户</th>
+        <th>平台</th>
         <th>账号</th>
         <th>目标</th>
         <th>状态</th>
@@ -16,8 +16,8 @@
       {% for job in jobs %}
       <tr>
         <td class="mono">{{ job.id }}</td>
-        <td>{{ job.tenant_name }}</td>
-        <td>{{ job.account_name }}</td>
+        <td class="mono">{{ job.platform }}</td>
+        <td class="mono">{{ job.account }}</td>
         <td class="mono truncate" title="{{ job.target }}">{{ job.target }}</td>
         <td><span class="badge badge-{{ job.badge }}">{{ job.state }}</span></td>
         <td>{{ job.attempts }}</td>

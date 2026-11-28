@@ -1,9 +1,11 @@
 # ADR 0002：转向 IM 出口代理
 
-- 状态：已接受
+- 状态：已被 ADR 0003 取代（账号池、租户、节点租约部分）
 - 日期：2026-11-28
 - 决策者：项目维护者
 - 取代：ADR 0001 中“中心只做控制面与路由”的范围界定
+
+> 历史文档：本文保留当时的账号池、租户与节点设计；当前实现以 [ADR 0003](0003-in-process-channels.md) 为准。文中旧协议链接已随 v1alpha3 基线删除。
 
 ## 背景
 
@@ -36,7 +38,7 @@ ADR 0001 面向 IM 接入：用户连接节点，中心负责路由与票据。�
 
 ### 5. 客户端协议
 
-`wss://<gateway>/v1/connect`，Bearer client token，JSON 帧。`message.send` 必须携带 `idempotency_key`；返回 `accepted` 只代表入队，最终结果通过事件或 `message.status` 查询。协议细节单独维护在 `docs/protocol/client-ws-v1alpha2.md`。
+`wss://<gateway>/v1/connect`，Bearer client token，JSON 帧。`message.send` 必须携带 `idempotency_key`；返回 `accepted` 只代表入队，最终结果通过事件或 `message.status` 查询。协议细节当时维护在 `docs/protocol/client-ws-v1alpha2.md`。
 
 ### 6. WebUI
 
@@ -44,7 +46,7 @@ WebUI 与中心同进程，服务端渲染：Askama 0.16 + rust-embed + 自写 C
 
 ### 7. 旧规范的关系
 
-`docs/protocol/v1alpha2.md` 的节点注册、心跳、配置拉取、WS 推送继续作为节点控制面参考；`user → node` 路由、presence、EdDSA 直连票据、中心内存中继在出口代理主场景中延期，等有明确需求再启用。
+当时的 `docs/protocol/v1alpha2.md` 节点注册、心跳、配置拉取、WS 推送继续作为节点控制面参考；`user → node` 路由、presence、EdDSA 直连票据、中心内存中继在出口代理主场景中延期，等有明确需求再启用。
 
 ### 8. Rust 版本
 

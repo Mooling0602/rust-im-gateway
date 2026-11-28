@@ -4,9 +4,9 @@ use anyhow::Context;
 use axum::{Json, Router, routing::get};
 use serde_json::json;
 
-use crate::{bootstrap, config::Config, gateway, web};
+use crate::{bootstrap, channel, config::Config, gateway, web};
 
-/// 启动中心服务。
+/// 启动网关服务。
 pub async fn run(config: Config) -> anyhow::Result<()> {
     let addr: SocketAddr = config
         .server
@@ -14,7 +14,17 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         .parse()
         .with_context(|| format!("parse http addr {}", config.server.http_addr))?;
 
+    if config.webui.enabled
+        && config.webui.admin_password_hash.is_none()
+        && config.webui.admin_password.is_none()
+    {
+        tracing::warn!(
+            "webui has no admin password configured; a one-time password will be generated at startup"
+        );
+    }
+
     let state = bootstrap::init(config).await?;
+    channel::start_all(&state).await?;
     let _dispatcher = gateway::spawn(state.clone());
 
     let app = Router::new()

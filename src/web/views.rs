@@ -62,9 +62,9 @@ impl PageContext {
 /// 状态值对应的徽标颜色类别。
 pub fn state_badge(state: &str) -> &'static str {
     match state {
-        "ONLINE" | "BOUND" | "SENT" | "ACTIVE" => "ok",
-        "QUEUED" | "DISPATCHED" | "UNBOUND" | "PENDING" | "CONNECTING" | "DEGRADED" => "warn",
-        "FAILED" | "OFFLINE" | "REVOKED" | "EXPIRED" | "ERROR" => "bad",
+        "ONLINE" | "SENT" | "ACTIVE" => "ok",
+        "QUEUED" | "DISPATCHED" | "CONNECTING" => "warn",
+        "FAILED" | "OFFLINE" | "ERROR" | "EXPIRED" => "bad",
         _ => "muted",
     }
 }
@@ -78,21 +78,17 @@ pub struct StateCount {
 
 /// 仪表盘统计。
 pub struct DashboardStats {
-    pub tenant_count: i64,
-    pub account_total: i64,
-    pub node_total: i64,
-    pub node_online: i64,
-    pub account_states: Vec<StateCount>,
+    pub channel_total: usize,
+    pub channel_online: usize,
     pub job_states: Vec<StateCount>,
-    pub has_account_states: bool,
     pub has_job_states: bool,
 }
 
 /// 出口任务列表行。
 pub struct JobRow {
     pub id: String,
-    pub tenant_name: String,
-    pub account_name: String,
+    pub platform: String,
+    pub account: String,
     pub target: String,
     pub state: String,
     pub badge: &'static str,
@@ -101,58 +97,15 @@ pub struct JobRow {
     pub last_error: String,
 }
 
-/// 租户下拉选项。
-pub struct TenantOption {
-    pub id: String,
-    pub name: String,
-}
-
-/// 账号列表行。
-pub struct AccountRow {
-    pub id: String,
-    pub tenant_name: String,
+/// 通道状态行。
+pub struct ChannelRow {
     pub platform: String,
+    pub account: String,
     pub display_name: String,
     pub state: String,
     pub badge: &'static str,
-    pub owner: String,
-    pub updated_at: String,
-}
-
-/// 新建账号表单的当前值（用于校验失败时回填）。
-#[derive(Default)]
-pub struct AccountFormView {
-    pub tenant_id: String,
-    pub platform: String,
-    pub display_name: String,
-}
-
-/// 账号详情。
-pub struct AccountDetailView {
-    pub id: String,
-    pub tenant_id: String,
-    pub tenant_name: String,
-    pub platform: String,
-    pub display_name: String,
-    pub state: String,
-    pub badge: &'static str,
-    pub owner: String,
-    pub lease_expires_at: String,
+    pub connected_at: String,
     pub last_seen_at: String,
-    pub fencing_token: i64,
-    pub has_credentials: bool,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-/// 节点列表行。
-pub struct NodeRow {
-    pub id: String,
-    pub state: String,
-    pub badge: &'static str,
-    pub platforms: String,
-    pub last_seen_at: String,
-    pub advertise_addr: String,
 }
 
 /// 登录页。
@@ -170,30 +123,10 @@ pub struct LoginTemplate {
 pub struct DashboardTemplate {
     pub ctx: PageContext,
     pub stats: DashboardStats,
+    pub channels: Vec<ChannelRow>,
+    pub has_channels: bool,
     pub jobs: Vec<JobRow>,
     pub has_jobs: bool,
-}
-
-/// 账号列表与新建表单。
-#[derive(Template)]
-#[template(path = "accounts.html")]
-pub struct AccountsTemplate {
-    pub ctx: PageContext,
-    pub tenants: Vec<TenantOption>,
-    pub accounts: Vec<AccountRow>,
-    pub has_tenants: bool,
-    pub has_accounts: bool,
-    pub form: AccountFormView,
-    /// 节点声明的平台，作为表单输入提示。
-    pub platform_options: Vec<String>,
-}
-
-/// 账号详情。
-#[derive(Template)]
-#[template(path = "account_detail.html")]
-pub struct AccountDetailTemplate {
-    pub ctx: PageContext,
-    pub account: AccountDetailView,
 }
 
 /// 出口任务列表。
@@ -203,15 +136,4 @@ pub struct JobsTemplate {
     pub ctx: PageContext,
     pub jobs: Vec<JobRow>,
     pub has_jobs: bool,
-}
-
-/// 节点列表。
-#[derive(Template)]
-#[template(path = "nodes.html")]
-pub struct NodesTemplate {
-    pub ctx: PageContext,
-    pub nodes: Vec<NodeRow>,
-    pub has_nodes: bool,
-    pub node_total: i64,
-    pub node_online: i64,
 }

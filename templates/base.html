@@ -14,9 +14,7 @@
   {% if ctx.authenticated %}
   <nav class="nav" aria-label="主导航">
     <a href="/ui" class="{% if ctx.active == "dashboard" %}active{% endif %}">仪表盘</a>
-    <a href="/ui/accounts" class="{% if ctx.active == "accounts" %}active{% endif %}">账号</a>
     <a href="/ui/jobs" class="{% if ctx.active == "jobs" %}active{% endif %}">任务</a>
-    <a href="/ui/nodes" class="{% if ctx.active == "nodes" %}active{% endif %}">节点</a>
     <form class="logout-form" method="post" action="/ui/logout">
       <input type="hidden" name="csrf" value="{{ ctx.csrf_token }}">
       <button class="btn btn-ghost" type="submit">退出</button>

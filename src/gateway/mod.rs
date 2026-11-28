@@ -1,11 +1,9 @@
-//! 中心数据面：客户端 WS、节点 WS 与出口任务调度。
+//! 数据面：客户端 WS 与进程内通道调度。
 //!
-//! 客户端协议见 `docs/protocol/client-ws-v1alpha2.md`；节点数据面帧由本模块定义，
-//! 节点控制面参考 `docs/protocol/v1alpha2.md`。
+//! 客户端协议见 `docs/protocol/client-ws-v1alpha3.md`。
 
 pub mod client;
 pub mod dispatch;
-pub mod node;
 
 use axum::{
     Router,
@@ -19,14 +17,13 @@ use crate::state::AppState;
 
 pub use dispatch::spawn;
 
-/// 客户端与节点连接的建议心跳间隔（毫秒）。
+/// 客户端连接的建议心跳间隔（毫秒）。
 pub(crate) const HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 
 /// 返回挂载在 `/v1` 下的数据面路由。
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/connect", get(client::connect))
-        .route("/v1/node/connect", get(node::connect))
         .with_state(state)
 }
 
@@ -52,18 +49,6 @@ pub(crate) fn sha256_hex(value: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
-}
-
-/// 常量时间字节比较，避免 token 校验泄露长度或前缀信息。
-pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 /// 发送一个 JSON 文本帧。

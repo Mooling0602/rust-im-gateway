@@ -1,39 +1,64 @@
 # rust-im-gateway
 
-IM 出口代理。服务或 PC 客户端通过一条出站 WebSocket 连接中心，由网关独占上游 IM 通道的凭据与会话，客户端不需要扫码、不需要保存上游 token。
+IM 出口代理。网关进程直接连接上游 IM 通道、独占凭据与会话，下游服务只用 client token 连接一条 WebSocket，并按平台和账号提交出口消息。
 
-- 状态：v0.1 开发中，协议与表结构还会变；当前只接了 mock 通道，真实上游 connector 待选型实现。
-- 架构决策：[ADR 0001](docs/decisions/0001-center-gateway-architecture.md)、[ADR 0002](docs/decisions/0002-egress-proxy-pivot.md)
-- 客户端协议：[client-ws v1alpha2](docs/protocol/client-ws-v1alpha2.md)
-- 节点控制面：[v1alpha2](docs/protocol/v1alpha2.md)（出口代理主场景下大部分延期）
+- 状态：v0.1 开发中；当前只实现进程内 mock 通道，真实上游 adapter 待实现。
+- 对外契约：[客户端 WebSocket 协议 v1alpha3](docs/protocol/client-ws-v1alpha3.md)。项目不提供官方客户端或 SDK，任何语言都可以按协议实现客户端。
+- 架构决策：[ADR 0004](docs/decisions/0004-nixos-module.md)（NixOS 部署）、[ADR 0003](docs/decisions/0003-in-process-channels.md)（当前）、[ADR 0002](docs/decisions/0002-egress-proxy-pivot.md)（历史）、[ADR 0001](docs/decisions/0001-center-gateway-architecture.md)（历史）。
 
 ## 架构
 
-```
-[服务 / PC 客户端] --WSS--> [中心] --任务/状态--> [节点] --平台协议--> [上游 IM]
-    只持有 client token      接入、鉴权、租户/账号         connector、上游会话
-                             租约、出口任务队列
+```text
+[服务 / 任意语言客户端] --WSS--> [网关] --进程内 adapter--> [上游 IM 通道 A]
+    只持有 client token          鉴权、队列、路由          [上游 IM 通道 B]
+                                  WebUI
 ```
 
-- 中心：客户端 WS、鉴权、账号注册、租约、SQLite 持久队列、入站事件 fan-out、WebUI。
-- 节点：运行 connector，持有上游登录态；单账号同一时刻只有一个活跃 connector。
-- 出口任务密文落库，带 TTL 与幂等键；投递完成或过期删除，不保存聊天历史。
+- 网关启动时读取 `[[channels]]`，为每条启用通道创建一个 adapter 和发送 worker。
+- 网关是唯一的常驻 daemon；WebUI 由 daemon 提供，`client-token` 等 CLI 是短命令。
+- adapter 直接连接上游平台，凭据和会话只在网关进程内；没有独立 node/connector 进程。
+- 客户端建连只用 client token；`message.send` 用 `(platform, account)` 选择已配置通道。
+- 不维护账号池、租户、租约或 fencing token；通道来自配置，WebUI 只读展示状态。
+- 出口任务密文落库，带 TTL 与幂等键；投递完成或过期后删除，不保存聊天历史。
 
 ## 快速开始
 
 ```sh
-# 1. 启动中心（首次会创建 data/im-gateway.db、data/master.key，并打印一次性 bootstrap client token）
+cp im-gateway.example.toml im-gateway.toml
 cargo run -- server
-
-# 2. 打开 WebUI
-# http://127.0.0.1:7080/ui
-# 未配置管理员密码时会生成一次性密码并打印到日志
-
-# 3. 另开终端启动 mock 节点（自动读取中心生成的 data/node.token）
-cargo run -- mock
 ```
 
-首次启动日志中的 `client_token` 只打印一次；客户端用它连接 `ws://127.0.0.1:7080/v1/connect`。节点 token 会以 0600 权限写入 `data/node.token`，同机 node/mock 自动读取；异机部署用 `IM_GATEWAY_NODE_TOKEN` 注入。
+首次启动会创建 `data/im-gateway.db`、`data/master.key`，并打印一次性 bootstrap client token。打开 `http://127.0.0.1:7080/ui` 查看通道和任务；未配置管理员密码时也会打印一次性 WebUI 密码。
+
+示例配置内置两个 mock 通道 `mock/mock-a` 和 `mock/mock-b`。用任意语言的 WebSocket 客户端连接 `ws://127.0.0.1:7080/v1/connect`，在 `Authorization: Bearer <client_token>` 中带上 token，按[协议文档](docs/protocol/client-ws-v1alpha3.md)发送 `message.send`。
+
+## 后台运行
+
+`server` 是唯一的常驻 daemon；WebUI 由它提供，CLI 是一次性进程。当前提供 systemd user service，不需要 root：
+
+```sh
+git clone <仓库地址> rust-im-gateway   # 已有仓库可跳过
+cd rust-im-gateway
+cargo build --release
+cp im-gateway.example.toml im-gateway.toml
+# 编辑 im-gateway.toml，至少检查监听地址、通道和管理员密码
+
+./deploy/install-systemd-user.sh
+```
+
+脚本按**当前仓库的绝对路径**生成 `~/.config/systemd/user/im-gateway.service`，然后执行 `daemon-reload`、`enable`、`restart`，并尝试 `loginctl enable-linger "$USER"`。因此仓库可以 clone 到任意无空格、且路径不含 `%` 的位置，不依赖 `~/Workspace/rust-im-gateway`。
+
+- 当前没有预编译发行包，其他用户需要安装 Rust 工具链后从源码构建；脚本要求先完成 `cargo build --release`。
+
+- 需要 systemd 和可用的 user manager；要保证退出登录、重启后仍运行，用户需要 linger（脚本会尝试开启）。
+- 如果已经手动启动了 `server`，先停掉，避免端口冲突。
+- 升级或移动仓库后，重新 `cargo build --release` 再运行脚本；脚本会覆盖 `~/.config/systemd/user/im-gateway.service` 并重启服务。
+- 状态、日志和重启：`systemctl --user status im-gateway`、`tail -f data/gateway.log`、`systemctl --user restart im-gateway`。日志也包含首次打开 WebUI 登录页时生成的一次性密码；生产环境应配置 `webui.admin_password_hash`，不要依赖一次性密码。
+- 网关按单实例设计；不要让两个 daemon 同时使用同一个数据库和端口。
+- `client-token` 命令直接使用 SQLite WAL 连接，可在 daemon 运行时执行；新 token 在下一次 WS 鉴权立即可用，吊销也在下一次请求时生效，不需要重启 daemon。
+- WebUI 与 CLI 共享同一个 daemon/数据库；当前 token 管理入口在 CLI，WebUI 负责登录、状态、任务与通道展示。
+- 默认数据（SQLite、master key）在仓库下 `data/`；生产环境建议把 `database.url` 和 `master_key_file` 改到独立的持久目录。`im-gateway.toml` 已被 `.gitignore` 忽略，不要把真实凭据提交到仓库。
+- 这是用户级服务；系统级服务需要自行把 unit 放到 `/etc/systemd/system` 并设置 `User`/`Group` 与目录权限，当前不提供一键脚本。
 
 ## 配置
 
@@ -41,16 +66,29 @@ cargo run -- mock
 
 ```sh
 cp im-gateway.example.toml im-gateway.toml
-cargo run -- check          # 打印解析后的配置
+cargo run -- check
 ```
 
-敏感项优先用环境变量覆盖：`IM_GATEWAY_MASTER_KEY`、`IM_GATEWAY_ADMIN_PASSWORD`、`IM_GATEWAY_ADMIN_PASSWORD_HASH`、`IM_GATEWAY_NODE_TOKEN`、`IM_GATEWAY_DATABASE_URL`。
+通道示例：
+
+```toml
+[[channels]]
+platform = "mock"
+account = "mock-a"
+display_name = "Mock A"
+adapter = "mock"
+enabled = true
+```
+
+敏感项优先用环境变量覆盖：`IM_GATEWAY_MASTER_KEY`、`IM_GATEWAY_ADMIN_PASSWORD`、`IM_GATEWAY_ADMIN_PASSWORD_HASH`、`IM_GATEWAY_CLIENT_TOKEN`、`IM_GATEWAY_DATABASE_URL`。
 
 生成管理员密码哈希：
 
 ```sh
 cargo run -- hash-password 'your-password'
 ```
+
+当前是早期开发基线，不提供历史数据库、旧协议或旧配置的兼容迁移；升级时删除本地 `data/im-gateway.db` 后重新启动即可。
 
 ## 常用命令
 
@@ -59,38 +97,36 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run -- server
-cargo run -- mock
 cargo run -- migrate
 cargo run -- check
+cargo run -- client-token create --name rewards-monitor
+cargo run -- client-token list
+cargo run -- client-token revoke <id>
 ```
 
-发送一条测试消息（`IM_GATEWAY_CLIENT_TOKEN` 用首次启动日志里的 bootstrap token，`IM_GATEWAY_ACCOUNT_ID` 可在 WebUI 账号页新建后获取）：
-
-```sh
-IM_GATEWAY_CLIENT_TOKEN=<token> IM_GATEWAY_ACCOUNT_ID=<account-id> cargo run --example send
-```
+`client-token create` 把原始 token 只写到 stdout，id/name 和一次性提示写到 stderr；数据库只保存 SHA-256。`list` 不显示哈希，`revoke` 按 id 吊销。token 管理命令不依赖 daemon 运行，因为 SQLite 使用 WAL 并设置了 busy timeout；用 `--config` 指向与 daemon 相同的配置，确保 `database.url` 一致。
 
 ## Nix
 
-提供 `flake.nix`、`flake.lock` 与 `nix develop` 开发环境，详见 [docs/nix.md](docs/nix.md)。flake 求值、`nix develop`、`nix build`、完整 `nix flake check` 与 `nix run` 已在 x86_64-linux 验证。
+提供 `flake.nix`、`flake.lock`、`nix develop` 开发环境与 `nixosModules.default`，详见 [docs/nix.md](docs/nix.md)。flake 求值、`nix develop`、`nix build`、完整 `nix flake check`、`nix run` 与 NixOS 模块求值已在 x86_64-linux 验证。NixOS 用户可在配置中导入模块并设置 `services.rust-im-gateway.enable = true`。
 
 ## 目录
 
-- `src/`：单 crate，中心、节点、WebUI 与存储
-- `migrations/`：SQLite 迁移
+- `src/`：网关、进程内通道适配器、WebUI 与存储
+- `migrations/`：SQLite 新基线
 - `templates/`、`static/`：WebUI 模板与静态资源
-- `tests/`：集成测试与 mock 节点
-- `examples/send.rs`：最小客户端示例
+- `tests/`：集成测试与最小测试客户端
 - `docs/decisions/`：ADR
-- `docs/protocol/`：协议规范
+- `docs/protocol/`：公开协议规范
+- `deploy/`：systemd 等部署文件
+- `nix/`：NixOS 模块
 
 ## 安全
 
-- 生产必须 TLS；上游凭据与任务 payload 使用 XChaCha20-Poly1305 信封加密。
-- 管理员密码用 Argon2id；客户端 token 只存 SHA-256 摘要。
-- 禁止把真实 token、密钥、节点地址提交到仓库；示例配置只用假值。
-- WebUI 同源校验只对 loopback Host 兼容 Android WebView 的 `Origin: null`；其他 Origin 仍拒绝。
-- 单点上游账号故障切换可能需要重新扫码，产品不承诺无感切换。
+- 生产必须使用 TLS；上游凭据与会话只存在于网关进程，禁止把 token、密钥或真实上游地址提交到仓库。
+- 出口任务 payload 使用 XChaCha20-Poly1305 信封加密；client token 只存 SHA-256 摘要。
+- 管理员密码用 Argon2id；WebUI 同源校验只对 loopback Host 兼容 Android WebView 的 `Origin: null`，其他 Origin 仍拒绝。
+- 网关当前按单实例设计；多实例会重复登录同一上游账号。真实 adapter 的登录、重连和故障切换需要单独实现。
 
 ## 许可
 

@@ -4,16 +4,15 @@
 
 ## 项目
 
-rust-im-gateway 是 IM 出口代理：服务或 PC 客户端通过一条出站 WebSocket 连接中心，网关独占上游通道凭据与会话；中心负责接入、鉴权、租户与账号、租约、出口任务持久队列，节点运行 connector 并承载上游会话。当前为单 crate，稳定后再拆 workspace。架构背景见 ADR 0002。
+rust-im-gateway 是 IM 出口代理：下游服务通过一条出站 WebSocket 连接网关，网关进程内直接承载上游通道 adapter、凭据与会话；网关负责鉴权、按 `(platform, account)` 路由、出口任务持久队列与 WebUI。当前为单 crate，不保留独立 node/connector 进程、账号池、租户或租约。架构背景见 ADR 0003。
 
 ## 目录
 
-- `src/`：中心、节点、WebUI 与存储实现（单 crate）
-- `tests/`：集成测试与 mock 节点
-- `examples/`：最小客户端示例
-- `migrations/`：SQLite 迁移
+- `src/`：网关、进程内通道 adapter、WebUI 与存储实现（单 crate）
+- `tests/`：集成测试与最小测试客户端
+- `migrations/`：SQLite 新基线
 - `templates/`、`static/`：WebUI 模板与静态资源
-- `docs/protocol/`：协议规范，按版本维护（如 v1alpha2）
+- `docs/protocol/`：公开、语言无关的协议规范
 - `docs/decisions/`：架构决策记录（ADR）
 - `proto/`：协议源文件；生成物禁止手改
 
@@ -24,20 +23,20 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run -- server
-cargo run -- mock
-# cargo run -- node  # 真实 connector 待接；v0.1 用 mock 联调
+cargo run -- migrate
+cargo run -- check
 ```
 
 上面三条检查全绿后才能提交。
 
 ## 硬约束
 
-1. 中心不持久化聊天历史；出口任务与入站事件只作为短期投递状态保存（密文、TTL、幂等键），投递完成或过期即删除，不提供历史检索。
+1. 网关不持久化聊天历史；出口任务只作为短期投递状态保存（密文、TTL、幂等键），投递完成或过期即删除，不提供历史检索。
 2. 协议先行：改字段、事件、错误码必须同步改 `docs/protocol/` 并升版本，代码跟随规范。
 3. 架构决策写 ADR，不留在聊天记录或 commit 正文里。
 4. 新增依赖或改 feature 要说明理由与体积影响。
-5. 禁止提交密钥、token、证书和真实节点地址；示例配置只用假值。
-6. proto、迁移等生成物禁止手改，改源文件重新生成。
+5. 禁止提交密钥、token、证书和真实上游地址；示例配置只用假值。
+6. proto 等生成物禁止手改；迁移在当前早期基线阶段可整体重置，不提供历史兼容升级。
 
 ## 写作
 

@@ -1,7 +1,8 @@
 pub mod bootstrap;
+pub mod channel;
 pub mod cli;
+pub mod client_token;
 pub mod config;
-pub mod connector;
 pub mod crypto;
 pub mod error;
 pub mod gateway;

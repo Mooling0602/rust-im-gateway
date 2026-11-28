@@ -1,19 +1,32 @@
 use std::{env, fs, path::Path};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use serde::{Deserialize, Serialize};
 
 /// 顶层配置，来自 TOML 文件，敏感项可用环境变量覆盖。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub webui: WebUiConfig,
     pub gateway: GatewayConfig,
-    pub node: NodeConfig,
+    pub channels: Vec<ChannelConfig>,
     pub logging: LoggingConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            database: DatabaseConfig::default(),
+            webui: WebUiConfig::default(),
+            gateway: GatewayConfig::default(),
+            channels: vec![ChannelConfig::default()],
+            logging: LoggingConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,15 +34,12 @@ pub struct Config {
 pub struct ServerConfig {
     /// HTTP、WebSocket 与 WebUI 的监听地址。
     pub http_addr: String,
-    /// 预留给 gRPC 控制面的地址。
-    pub grpc_addr: String,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             http_addr: "127.0.0.1:7080".to_owned(),
-            grpc_addr: "127.0.0.1:7443".to_owned(),
         }
     }
 }
@@ -106,28 +116,51 @@ impl Default for GatewayConfig {
     }
 }
 
+/// 网关进程内直接持有的一个上游通道。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct NodeConfig {
-    pub id: String,
-    pub token: Option<String>,
-    pub token_file: String,
-    pub center_url: String,
-    pub advertise_addr: String,
-    pub platforms: Vec<String>,
+pub struct ChannelConfig {
+    /// 上游平台标识，例如 mock、qq、telegram。
+    pub platform: String,
+    /// 平台内唯一的上游账号标识，也是客户端请求里的路由键。
+    pub account: String,
+    /// 展示名称。
+    pub display_name: String,
+    /// 适配器实现名，例如 mock。
+    pub adapter: String,
+    /// 是否接收出口任务。
+    pub enabled: bool,
+    /// 适配器专用配置；当前 mock 不使用。
+    pub options: toml::Table,
 }
 
-impl Default for NodeConfig {
+impl Default for ChannelConfig {
     fn default() -> Self {
         Self {
-            id: "node-local".to_owned(),
-            token: None,
-            token_file: "data/node.token".to_owned(),
-            center_url: "ws://127.0.0.1:7080/v1/node/connect".to_owned(),
-            advertise_addr: "grpc://127.0.0.1:7444".to_owned(),
-            platforms: vec!["mock".to_owned()],
+            platform: "mock".to_owned(),
+            account: "mock-bot".to_owned(),
+            display_name: "Mock Bot".to_owned(),
+            adapter: "mock".to_owned(),
+            enabled: true,
+            options: toml::Table::new(),
         }
     }
+}
+
+/// 平台标识只允许小写字母、数字、下划线和连字符。
+pub fn valid_platform(value: &str) -> bool {
+    (1..=32).contains(&value.len())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
+}
+
+/// 账号标识不允许空白和控制字符，长度 1–128。
+pub fn valid_account(value: &str) -> bool {
+    (1..=128).contains(&value.chars().count())
+        && value
+            .chars()
+            .all(|ch| !ch.is_control() && !ch.is_whitespace())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,31 +195,13 @@ impl Config {
         };
 
         config.apply_env();
-        config.resolve_node_token();
         config.validate()?;
         Ok(config)
-    }
-
-    /// 节点 token 未显式配置时，尝试从共享文件读取，方便中心与 mock 跨进程联调。
-    fn resolve_node_token(&mut self) {
-        if self.node.token.is_some() {
-            return;
-        }
-        let path = Path::new(&self.node.token_file);
-        if let Ok(raw) = fs::read_to_string(path) {
-            let token = raw.trim();
-            if !token.is_empty() {
-                self.node.token = Some(token.to_owned());
-            }
-        }
     }
 
     fn apply_env(&mut self) {
         if let Some(value) = env_str("IM_GATEWAY_HTTP_ADDR") {
             self.server.http_addr = value;
-        }
-        if let Some(value) = env_str("IM_GATEWAY_GRPC_ADDR") {
-            self.server.grpc_addr = value;
         }
         if let Some(value) = env_str("IM_GATEWAY_DATABASE_URL") {
             self.database.url = value;
@@ -209,15 +224,6 @@ impl Config {
         if let Some(value) = env_str("IM_GATEWAY_MASTER_KEY_FILE") {
             self.gateway.master_key_file = value;
         }
-        if let Some(value) = env_str("IM_GATEWAY_NODE_ID") {
-            self.node.id = value;
-        }
-        if let Some(value) = env_str("IM_GATEWAY_NODE_TOKEN") {
-            self.node.token = Some(value);
-        }
-        if let Some(value) = env_str("IM_GATEWAY_CENTER_URL") {
-            self.node.center_url = value;
-        }
         if let Some(value) = env_str("IM_GATEWAY_LOG") {
             self.logging.filter = value;
         }
@@ -232,14 +238,34 @@ impl Config {
             .parse::<std::net::SocketAddr>()
             .with_context(|| format!("invalid server.http_addr: {}", self.server.http_addr))?;
 
-        if self.webui.enabled
-            && self.webui.admin_password_hash.is_none()
-            && self.webui.admin_password.is_none()
-        {
-            // 启动时会生成一次性密码并打印到日志，这里只提示。
-            eprintln!(
-                "warning: webui has no admin password configured; a one-time password will be generated at startup"
-            );
+        let mut routes = std::collections::HashSet::new();
+        for channel in &self.channels {
+            if !valid_platform(&channel.platform) {
+                bail!(
+                    "invalid channel platform `{}`: use 1-32 lowercase letters, digits, `_` or `-`",
+                    channel.platform
+                );
+            }
+            if !valid_account(&channel.account) {
+                bail!(
+                    "invalid channel account `{}`: use 1-128 characters without whitespace or control characters",
+                    channel.account
+                );
+            }
+            if channel.adapter.trim().is_empty() {
+                bail!(
+                    "channel {}/{} has an empty adapter name",
+                    channel.platform,
+                    channel.account
+                );
+            }
+            if !routes.insert((channel.platform.clone(), channel.account.clone())) {
+                bail!(
+                    "duplicate channel route {}/{}",
+                    channel.platform,
+                    channel.account
+                );
+            }
         }
 
         Ok(())
@@ -295,14 +321,28 @@ mod tests {
     }
 
     #[test]
-    fn node_token_is_read_from_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("node.token");
-        fs::write(&path, "node-token-from-file\n").expect("write token");
+    fn default_channel_is_valid() {
+        let config = Config::default();
+        config.validate().expect("default config");
+        assert_eq!(config.channels.len(), 1);
+        assert_eq!(config.channels[0].adapter, "mock");
+    }
 
+    #[test]
+    fn invalid_channel_route_is_rejected() {
         let mut config = Config::default();
-        config.node.token_file = path.to_string_lossy().into_owned();
-        config.resolve_node_token();
-        assert_eq!(config.node.token.as_deref(), Some("node-token-from-file"));
+        config.channels[0].platform = "MOCK".to_owned();
+        assert!(config.validate().is_err());
+
+        config.channels[0].platform = "mock".to_owned();
+        config.channels[0].account = "bad account".to_owned();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn duplicate_channel_routes_are_rejected() {
+        let mut config = Config::default();
+        config.channels.push(config.channels[0].clone());
+        assert!(config.validate().is_err());
     }
 }

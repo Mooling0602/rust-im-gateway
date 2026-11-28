@@ -2,18 +2,21 @@ use clap::Parser;
 use rust_im_gateway::{
     bootstrap,
     cli::{Cli, Command},
+    client_token,
     config::{self, Config},
-    connector, server, telemetry,
+    server, telemetry,
 };
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let config = Config::load(&cli.config)?;
-    telemetry::init(&config.logging)?;
 
     match cli.command {
-        Command::Server => server::run(config).await,
+        Command::Server => {
+            telemetry::init(&config.logging)?;
+            server::run(config).await
+        }
         Command::Check => {
             println!("{}", toml::to_string_pretty(&config)?);
             Ok(())
@@ -23,7 +26,6 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Migrate => bootstrap::run_migrations(&config).await,
-        Command::Mock => connector::run_mock(config).await,
-        Command::Node => anyhow::bail!("node runtime not implemented yet"),
+        Command::ClientToken { command } => client_token::run(&config, command).await,
     }
 }

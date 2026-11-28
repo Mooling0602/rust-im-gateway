@@ -1,6 +1,6 @@
 //! WebUI 管理控制台。
 //!
-//! 与中心同进程，服务端渲染：`Askama 0.16` + axum，静态资源用 `rust-embed` 编进二进制，
+//! 与网关同进程，服务端渲染：`Askama 0.16` + axum，静态资源用 `rust-embed` 编进二进制，
 //! 不依赖 Node 构建链、CDN 或外部字体。
 //!
 //! 路由以 `/ui` 为前缀，静态资源以 `/static` 为前缀，调用方在根路由上 `merge` 即可：
@@ -20,7 +20,7 @@ use axum::{
     extract::Request,
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 
@@ -31,6 +31,7 @@ use crate::{error::AppError, state::AppState};
 /// 路由路径自带 `/ui`、`/static` 前缀，供根路由直接 `merge`，不要再嵌套 `/ui`。
 pub fn router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(|| async { Redirect::to("/ui") }))
         .route("/ui", get(handlers::dashboard))
         .route("/ui/", get(handlers::dashboard))
         .route(
@@ -38,14 +39,7 @@ pub fn router(state: AppState) -> Router {
             get(handlers::login_page).post(handlers::login_submit),
         )
         .route("/ui/logout", post(handlers::logout))
-        .route(
-            "/ui/accounts",
-            get(handlers::accounts_page).post(handlers::accounts_create),
-        )
-        .route("/ui/accounts/{id}", get(handlers::account_detail))
-        .route("/ui/accounts/{id}/delete", post(handlers::account_delete))
         .route("/ui/jobs", get(handlers::jobs_page))
-        .route("/ui/nodes", get(handlers::nodes_page))
         .route("/static/{*path}", get(assets::serve))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)

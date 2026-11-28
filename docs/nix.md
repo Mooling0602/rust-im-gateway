@@ -1,16 +1,17 @@
 # Nix 开发环境
 
-本仓库提供 [flake.nix](../flake.nix)、[flake.lock](../flake.lock) 与 [.envrc](../.envrc)：用 `nix develop` 得到可复现的 Rust 开发环境，用 `nix build` 构建发布产物。`flake.lock` 已生成；已在 x86_64-linux 上实际完成 `nix develop`、`nix build`、完整 `nix flake check` 与 `nix run`，并确认运行时闭包不含 openssl。其他平台按文末清单在对应机器上复验。
+本仓库提供 [flake.nix](../flake.nix)、[flake.lock](../flake.lock) 与 [.envrc](../.envrc)：用 `nix develop` 得到可复现的 Rust 开发环境，用 `nix build` 构建发布产物，用 `nixosModules.default` 在 NixOS 上声明式托管服务。`flake.lock` 已生成；已在 x86_64-linux 上实际完成 `nix develop`、`nix build`、完整 `nix flake check`、`nix run` 和 NixOS 模块求值，并确认运行时闭包不含 openssl。其他平台按文末清单在对应机器上复验。
 
 ## 提供的输出
 
-flake 支持 `x86_64-linux`、`aarch64-linux`、`x86_64-darwin`、`aarch64-darwin`，每个平台提供：
+flake 支持 `x86_64-linux`、`aarch64-linux`、`x86_64-darwin`、`aarch64-darwin`，提供以下输出：
 
 | 输出 | 内容 |
 | --- | --- |
 | `devShells.<system>.default` | rust-overlay `stable.latest` 工具链（`cargo`/`rustc` 随工具链提供，附 `rust-src`、`clippy`、`rustfmt` 扩展）以及 `sqlite`、`pkg-config`、`cacert`、`just`；`shellHook` 导出 `RUST_BACKTRACE=1` 与 `SSL_CERT_FILE`，创建 `data/` 并打印常用命令 |
 | `packages.<system>.default` | `rustPlatform.buildRustPackage` 构建的 `rust-im-gateway`；`cargoLock.lockFile = ./Cargo.lock`，`buildInputs = [ sqlite ]`，`nativeBuildInputs = [ pkg-config ]`，不依赖 openssl |
-| `apps.<system>.default` | `nix run` 直接启动中心 `server` |
+| `apps.<system>.default` | `nix run` 直接启动网关 `server` |
+| `nixosModules.default` | NixOS 模块，声明 `services.rust-im-gateway.enable = true` 后以系统服务托管网关 |
 | `checks.<system>.default` | 与 `packages.<system>.default` 相同，供 `nix flake check` 构建 |
 
 `pname`、`version` 与二进制名从 `Cargo.toml` 读取：包名是 `rust-im-gateway`，`[[bin]]` 显式声明二进制名为 `im-gateway`，所以产物在 `result/bin/im-gateway`。开发环境与构建产物使用同一 rust-overlay stable 版本（开发环境额外挂 clippy/rustfmt/rust-src），不会出现两套 `rustc`/`cargo` 版本。
@@ -46,6 +47,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo run -- server
 cargo run -- check
+cargo run -- client-token --help
+cargo run -- client-token list
 ```
 
 默认读取仓库根目录的 `im-gateway.toml`（不存在时用内置默认值），SQLite 数据库默认 `data/im-gateway.db`、主密钥默认 `data/master.key`；可用 `IM_GATEWAY_CONFIG`、`IM_GATEWAY_DATABASE_URL`、`IM_GATEWAY_HTTP_ADDR` 等环境变量覆盖，完整列表见 [README](../README.md)。
@@ -58,21 +61,127 @@ nix build --no-link       # 不生成仓库根目录的 result 软链
 
 ./result/bin/im-gateway --help
 ./result/bin/im-gateway check   # 打印解析后的配置，不监听端口
+./result/bin/im-gateway client-token --help
 
 nix run .#default -- check           # 用 apps.default 运行打包产物
-nix run .#default -- server          # 启动中心，默认监听 127.0.0.1:7080
+nix run .#default -- server          # 启动网关，默认监听 127.0.0.1:7080
+nix run .#default -- client-token list
 ```
 
 `packages.default` 默认会执行 `cargo test`（`rustPlatform.buildRustPackage` 的 `doCheck = true`）；现有测试只用内存 SQLite，不依赖外部服务。
 
 `nix build` 会在仓库根目录产生 `result` 软链；`.gitignore` 已忽略 `/result` 与 `/result-*`，日常也建议用 `--no-link`。
 
+## 后台运行
+
+`server` 是唯一常驻进程，`client-token` 等 CLI 是短命令。非 NixOS 主机可继续使用源码树的 [deploy/install-systemd-user.sh](../deploy/install-systemd-user.sh)；它要求先 `cargo build --release`，不能直接套用 Nix store 里的二进制，详见 [README](../README.md)。
+
+### NixOS 模块
+
+模块的部署边界记录在 [ADR 0004](decisions/0004-nixos-module.md)。flake 提供 `nixosModules.default`，在 NixOS 配置中导入后可用 `services.rust-im-gateway.enable` 声明式托管：
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-im-gateway.url = "github:your-name/rust-im-gateway";
+  };
+
+  outputs = { self, nixpkgs, rust-im-gateway, ... }: {
+    nixosConfigurations.gateway = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        rust-im-gateway.nixosModules.default
+        {
+          system.stateVersion = "25.11";
+          services.rust-im-gateway = {
+            enable = true;
+            settings = {
+              server.http_addr = "127.0.0.1:7080";
+              channels = [
+                {
+                  platform = "mock";
+                  account = "mock-a";
+                  display_name = "Mock A";
+                  adapter = "mock";
+                  enabled = true;
+                }
+              ];
+            };
+            environmentFile = "/run/secrets/rust-im-gateway.env";
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+`settings` 会与模块默认值递归合并，再由 `pkgs.formats.toml` 生成 `/etc/rust-im-gateway.toml`。默认值如下：
+
+| 配置 | 默认值 |
+| --- | --- |
+| `server.http_addr` | `127.0.0.1:7080` |
+| `database.url` | `sqlite:///var/lib/rust-im-gateway/im-gateway.db?mode=rwc` |
+| `database.auto_migrate` | `true` |
+| `gateway.master_key_file` | `/var/lib/rust-im-gateway/master.key` |
+| `logging.filter` | 由应用内建默认值决定（`info`） |
+
+模块默认使用系统用户和组 `rust-im-gateway`，数据目录 `/var/lib/rust-im-gateway`，并以 `ProtectSystem=strict`、`ProtectHome=true`、`ReadWritePaths` 等选项收紧权限。数据目录不能位于 `/home` 或 `/root`，否则服务无法写入。需要自定义时：
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enable` | `false` | 是否启用服务 |
+| `package` | 本 flake 的 `packages.<system>.default` | 网关包；可覆盖为自定义构建 |
+| `settings` | `{}` | 生成 TOML 的配置集合，与 `configFile` 互斥 |
+| `configFile` | `null` | 直接提供完整配置文件；会复制到 `/etc/rust-im-gateway.toml` |
+| `environmentFile` | `null` | 运行时环境变量文件路径，不会复制进 Nix store |
+| `dataDir` | `/var/lib/rust-im-gateway` | SQLite、master key 与运行期文件目录 |
+| `user` / `group` | `rust-im-gateway` | 服务用户和组；改成其他值时需自行创建 |
+
+`settings` 不要放 `gateway.master_key`、`gateway.bootstrap_client_token` 或 `webui.admin_password`；模块会拒绝这些配置，避免密钥进入 Nix store。敏感值通过 `environmentFile` 注入，文件内容示例：
+
+```sh
+IM_GATEWAY_MASTER_KEY=<base64 的 32 字节密钥>
+IM_GATEWAY_ADMIN_PASSWORD_HASH=<Argon2id 哈希>
+```
+
+该文件必须对服务用户可读，例如创建后设置权限：
+
+```sh
+sudo chown root:rust-im-gateway /run/secrets/rust-im-gateway.env
+sudo chmod 0440 /run/secrets/rust-im-gateway.env
+```
+
+也可以用 sops-nix、agenix 等工具在 activation 阶段生成；不要用 `configFile` 或 `settings` 保存密钥。`IM_GATEWAY_DATABASE_URL` 等环境变量若在 `environmentFile` 中覆盖了数据库路径，用 CLI 时也要加载同一个文件。
+
+模块安装的配置路径固定为 `/etc/rust-im-gateway.toml`，并把网关二进制加入系统 PATH。用服务用户身份管理 token，避免 root 创建属于 root 的 SQLite WAL 文件：
+
+```sh
+sudo -u rust-im-gateway /run/current-system/sw/bin/im-gateway \
+  --config /etc/rust-im-gateway.toml client-token create --name rewards-monitor
+sudo -u rust-im-gateway /run/current-system/sw/bin/im-gateway \
+  --config /etc/rust-im-gateway.toml client-token list
+```
+
+服务管理：
+
+```sh
+systemctl status rust-im-gateway
+journalctl -u rust-im-gateway -f
+systemctl restart rust-im-gateway
+```
+
+首次启动的 bootstrap client token、未配置管理员密码时的一次性 WebUI 密码都写入 journal。默认只监听 `127.0.0.1:7080`；如果改监听 `0.0.0.0`，需要同时配置 `networking.firewall.allowedTCPPorts = [ 7080 ]`，并自行在前面放 TLS 反向代理。模块不创建通道凭据、TLS 证书或反向代理。
+
+默认 `settings.channels` 为空时，网关会使用应用内建的 `mock/mock-bot` 通道；生产环境应显式配置真实通道。早期开发基线不提供数据库兼容迁移；升级导致 schema 变化时，停止服务、删除 `/var/lib/rust-im-gateway/im-gateway.db` 后重启。备份时同时保留 `im-gateway.db` 和 `master.key`，master key 丢失后已入队任务无法解密。
+
 ## 检查
 
 ```sh
 nix flake check --no-build   # 只求值与校验，不构建
 nix flake check              # 求值并构建当前系统的 checks.default
-nix flake show               # 列出各平台的 packages / devShells / apps
+nix flake show               # 列出 packages / devShells / apps / nixosModules
 ```
 
 `nix flake check` 默认只检查当前系统；其他平台请在对应机器上分别执行。`--all-systems` 会额外求值其他平台，但本地构建异平台产物通常不可行（需要对应平台或远程构建器）。
@@ -84,19 +193,21 @@ nix flake show               # 列出各平台的 packages / devShells / apps
 已通过：
 
 - `nix flake metadata`；
-- `nix flake show --json`，四个平台的 packages 与 devShells 均完成求值；
-- `nix flake check --no-build`；
-- 在真实仓库执行 `git add -A` 后，`nix flake metadata` 与 `nix flake check --no-build` 通过（Nix 只提示 Git tree dirty，未提交不影响求值）；
-- `nix develop -c rustc --version`、`cargo --version`、`sqlite3 --version`、`just --version`：rustc/cargo 1.100.1，sqlite3 3.54.0，just 1.59.0；
-- 在 `nix develop` 中运行 `cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：13 个单测 + 3 个集成测试全绿；
-- `nix build --print-build-logs`：成功构建 `result`，构建过程执行 `cargo test`（13 + 3 全绿）；
-- `./result/bin/im-gateway --help`、`./result/bin/im-gateway check` 与 `nix run .#default -- check`；
+- `nix flake show --json`，四个平台的 packages 与 devShells、以及 `nixosModules.default` 均完成求值；
+- `nix flake check --no-build`（在包含未跟踪新文件的临时非 Git 副本中求值），NixOS 模块通过结构检查；
+- `nix develop -c cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：19 个单测 + 4 个集成测试全绿；
+- `nix build --print-build-logs`：成功构建，构建过程执行 `cargo test`（19 + 4 全绿）；
+- `nix run .#default -- client-token --help`：打包产物包含 token 管理 CLI；
+- `nix run .#default -- check`、`nix run .#default -- server` 的启动路径仍可用；
 - 完整 `nix flake check`：`checks.default` 实际构建成功；
-- `nix path-info -r ./result`：运行时闭包不含 openssl。
+- `nix path-info -r`：运行时闭包不含 openssl；
+- 用 `nixos/lib/eval-config.nix` 求值最小 NixOS 配置：默认值、`settings` 合并、`configFile` 路径、系统用户/组、`EnvironmentFile`、生成的 TOML 与 systemd 单元均符合预期；
+- 用 `target/release/im-gateway check` 解析模块生成的 TOML，并用临时绝对路径 SQLite URL 执行 `migrate`，均成功；
+- 生成的 systemd 单元通过 `systemd-analyze verify`（宿主的 Nix store 路径不可见，验证时把 `ExecStart` 临时替换为 `/bin/true`）。
 
 未覆盖：aarch64-linux、x86_64-darwin、aarch64-darwin 的实际构建；这些平台只完成求值，需在对应机器上复验。
 
-结论：x86_64-linux 上的 flake、开发环境、构建、测试、运行与运行时闭包均已实际验证，可按下一节在目标主机复验。
+结论：x86_64-linux 上的 flake、开发环境、构建、测试、运行、运行时闭包与 NixOS 模块求值均已实际验证；NixOS 模块的验证不包含虚拟机启动，部署到真实主机后仍需检查 systemd、权限、journal 与端口。
 
 ## 在普通主机上复验
 
@@ -104,6 +215,7 @@ nix flake show               # 列出各平台的 packages / devShells / apps
 
 ```sh
 # 0. 让 Nix 看到文件（实测只需索引；提交仍需先审核提交信息）
+#    新增但未跟踪的源文件（例如 src/client_token.rs）在 git add 前不会进入 flake 源。
 git add -A
 
 # 1. 确认锁文件
@@ -125,9 +237,16 @@ nix develop -c bash -c 'cargo fmt --all --check && cargo clippy --all-targets --
 nix build --print-build-logs
 ./result/bin/im-gateway --help
 ./result/bin/im-gateway check
+./result/bin/im-gateway client-token --help
 nix run .#default -- check
+nix run .#default -- client-token --help
 
-# 5. 确认运行时闭包不含 openssl
+# 5. NixOS 模块：在 NixOS 主机上把上面的示例加入 configuration.nix 后
+sudo nixos-rebuild switch
+systemctl status rust-im-gateway
+journalctl -u rust-im-gateway -n 50 --no-pager
+
+# 6. 确认运行时闭包不含 openssl
 nix path-info -r ./result | grep -i openssl || echo 'runtime closure 不含 openssl'
 ```
 

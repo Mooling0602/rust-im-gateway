@@ -1,6 +1,6 @@
 //! 客户端 WS：鉴权、握手、请求分发与事件推送。
 //!
-//! 帧格式遵循 `docs/protocol/client-ws-v1alpha2.md`。
+//! 帧格式遵循 `docs/protocol/client-ws-v1alpha3.md`。
 
 use axum::{
     extract::{
@@ -16,12 +16,13 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::{
-    state::{AppState, GatewayEvent},
+    config::{valid_account, valid_platform},
+    state::{AppState, ChannelState, GatewayEvent, RouteKey},
     timeutil::now_ms,
 };
 
 /// 本端点支持的客户端子协议。
-const PROTOCOL: &str = "im-gateway.client.v1alpha2";
+const PROTOCOL: &str = "im-gateway.client.v1alpha3";
 /// 单条消息正文上限，与协议一致（64 KiB）。
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// target 最大字符数，与协议一致。
@@ -31,7 +32,6 @@ const MAX_TARGET_CHARS: usize = 512;
 struct Session {
     /// 本连接会话 ID。
     session_id: String,
-    tenant_id: String,
     client_token_id: String,
 }
 
@@ -84,20 +84,18 @@ pub async fn connect(
 
 /// 用 SHA-256 摘要查未吊销的客户端 token。
 async fn lookup_token(state: &AppState, token_hash: &str) -> anyhow::Result<Option<Session>> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, tenant_id FROM client_tokens WHERE token_hash = ? AND revoked_at IS NULL",
-    )
-    .bind(token_hash)
-    .fetch_optional(&state.pool)
-    .await?;
-    Ok(row.map(|(client_token_id, tenant_id)| Session {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM client_tokens WHERE token_hash = ? AND revoked_at IS NULL")
+            .bind(token_hash)
+            .fetch_optional(&state.pool)
+            .await?;
+    Ok(row.map(|(client_token_id,)| Session {
         session_id: Uuid::now_v7().to_string(),
-        tenant_id,
         client_token_id,
     }))
 }
 
-/// 连接生命周期：发 hello_ok，然后同时处理客户端请求与中心事件。
+/// 连接生命周期：发 hello_ok，然后同时处理客户端请求与网关事件。
 async fn serve(socket: WebSocket, state: AppState, session: Session) {
     let (mut sink, mut stream) = socket.split();
 
@@ -132,7 +130,7 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                         }
                     }
                     Message::Binary(_) => {
-                        let error = ProtocolError::invalid("binary frames are not used in v1alpha2");
+                        let error = ProtocolError::invalid("binary frames are not used in v1alpha3");
                         if send_protocol_error(&mut sink, None, error).await.is_err() { break; }
                     }
                     Message::Close(_) => break,
@@ -142,7 +140,7 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
             event = events.recv() => {
                 match event {
                     Ok(event) => {
-                        if let Some(frame) = event_frame(&session.tenant_id, &mut event_seq, event)
+                        if let Some(frame) = event_frame(&session.client_token_id, &mut event_seq, event)
                             && super::send_json(&mut sink, &frame).await.is_err()
                         {
                             break;
@@ -234,7 +232,7 @@ async fn handle_frame(
             super::send_json(sink, &frame).await.is_ok()
         }
         Some("ack") | Some("pong") => {
-            // 本版本不回放事件，ack 仅保持协议兼容。
+            // 本版本不回放事件，收到也无需处理。
             true
         }
         other => {
@@ -259,31 +257,54 @@ async fn handle_request(
     match method {
         "message.send" => message_send(state, session, params).await,
         "message.status" => message_status(state, session, params).await,
-        "account.list" => account_list(state, session).await,
         "ping" => Ok(json!({ "server_time": now_ms() })),
         other => Err(ProtocolError::invalid(format!("unknown method `{other}`"))),
     }
 }
 
-/// `message.send`：校验账号归属后落库出口任务（payload 加密），返回 `QUEUED`。
+/// `message.send`：校验路由后落库出口任务（payload 加密），返回 `QUEUED`。
 async fn message_send(
     state: &AppState,
     session: &Session,
     params: &Value,
 ) -> Result<Value, ProtocolError> {
-    let account_id = required_str(params, "account_id")?;
+    let platform = required_str(params, "platform")?;
+    if !valid_platform(&platform) {
+        return Err(ProtocolError::invalid(
+            "platform must be 1-32 lowercase letters, digits, `_` or `-`",
+        ));
+    }
+    let account = required_str(params, "account")?;
+    if !valid_account(&account) {
+        return Err(ProtocolError::invalid(
+            "account must be 1-128 characters without whitespace or control characters",
+        ));
+    }
+    let key = RouteKey::new(&platform, &account);
+    let route = state.channels.read().await.get(&key).cloned();
+    let Some(route) = route else {
+        return Err(ProtocolError::new(
+            "route.not_found",
+            "platform/account is not configured",
+        ));
+    };
+    if route.state == ChannelState::Disabled || route.tx.is_none() {
+        return Err(ProtocolError::new(
+            "route.unavailable",
+            "platform/account is disabled",
+        ));
+    }
+
     let target = required_str(params, "target")?;
     if target.chars().count() > MAX_TARGET_CHARS {
         return Err(ProtocolError::invalid(format!(
             "target exceeds {MAX_TARGET_CHARS} characters"
         )));
     }
-    // 协议用 content.text；同时兼容扁平 text，方便早期客户端。
     let text = params
         .get("content")
         .and_then(|content| content.get("text"))
         .and_then(Value::as_str)
-        .or_else(|| params.get("text").and_then(Value::as_str))
         .ok_or_else(|| ProtocolError::invalid("missing field `content.text`"))?;
     if text.len() > MAX_TEXT_BYTES {
         return Err(ProtocolError::new(
@@ -292,24 +313,11 @@ async fn message_send(
         ));
     }
     let idempotency_key = required_str(params, "idempotency_key")?;
-    if idempotency_key.is_empty() {
-        return Err(ProtocolError::invalid("idempotency_key must not be empty"));
-    }
-
-    // 账号必须属于当前租户，否则按不存在处理，避免泄露其他租户信息。
-    let account: Option<(String, String)> =
-        sqlx::query_as("SELECT id, platform FROM channel_accounts WHERE id = ? AND tenant_id = ?")
-            .bind(&account_id)
-            .bind(&session.tenant_id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(ProtocolError::internal)?;
-    let Some((account_id, _platform)) = account else {
-        return Err(ProtocolError::new(
-            "account.not_found",
-            "account does not belong to this tenant",
+    if idempotency_key.is_empty() || idempotency_key.chars().count() > 256 {
+        return Err(ProtocolError::invalid(
+            "idempotency_key must be 1-256 characters",
         ));
-    };
+    }
 
     let now = now_ms();
     let max_ttl_secs = state.config.gateway.job_ttl_secs.max(1);
@@ -332,15 +340,15 @@ async fn message_send(
     // 幂等键冲突时不覆盖已有任务，直接复用已有 job_id。
     let inserted = sqlx::query(
         "INSERT INTO outbound_jobs \
-         (id, tenant_id, account_id, client_token_id, idempotency_key, target, payload_nonce, payload_ciphertext, \
+         (id, client_token_id, platform, account, idempotency_key, target, payload_nonce, payload_ciphertext, \
           state, attempts, next_attempt_at, created_at, updated_at, expires_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?, ?, ?) \
-         ON CONFLICT (tenant_id, account_id, idempotency_key) DO NOTHING",
+         ON CONFLICT (client_token_id, idempotency_key) DO NOTHING",
     )
     .bind(&job_id)
-    .bind(&session.tenant_id)
-    .bind(&account_id)
     .bind(&session.client_token_id)
+    .bind(&platform)
+    .bind(&account)
     .bind(&idempotency_key)
     .bind(&target)
     .bind(&sealed.nonce)
@@ -356,10 +364,9 @@ async fn message_send(
     if inserted.rows_affected() == 0 {
         let existing: Option<(String, String, i64)> = sqlx::query_as(
             "SELECT id, state, created_at FROM outbound_jobs \
-             WHERE tenant_id = ? AND account_id = ? AND idempotency_key = ?",
+             WHERE client_token_id = ? AND idempotency_key = ?",
         )
-        .bind(&session.tenant_id)
-        .bind(&account_id)
+        .bind(&session.client_token_id)
         .bind(&idempotency_key)
         .fetch_optional(&state.pool)
         .await
@@ -375,7 +382,12 @@ async fn message_send(
         }));
     }
 
-    tracing::info!(job_id = %job_id, account_id = %account_id, "message.send queued");
+    tracing::info!(
+        job_id = %job_id,
+        platform = %platform,
+        account = %account,
+        "message.send queued"
+    );
     Ok(json!({
         "job_id": job_id,
         "state": "QUEUED",
@@ -383,7 +395,7 @@ async fn message_send(
     }))
 }
 
-/// `message.status`：按租户查询出口任务状态。
+/// `message.status`：按 client token 查询出口任务状态。
 async fn message_status(
     state: &AppState,
     session: &Session,
@@ -392,10 +404,10 @@ async fn message_status(
     let job_id = required_str(params, "job_id")?;
     let row: Option<(String, String, i64, Option<String>, i64, i64)> = sqlx::query_as(
         "SELECT id, state, attempts, last_error, created_at, updated_at \
-         FROM outbound_jobs WHERE id = ? AND tenant_id = ?",
+         FROM outbound_jobs WHERE id = ? AND client_token_id = ?",
     )
     .bind(&job_id)
-    .bind(&session.tenant_id)
+    .bind(&session.client_token_id)
     .fetch_optional(&state.pool)
     .await
     .map_err(ProtocolError::internal)?;
@@ -410,30 +422,6 @@ async fn message_status(
         "created_at": created_at,
         "updated_at": updated_at,
     }))
-}
-
-/// `account.list`：列出当前租户的账号。
-async fn account_list(state: &AppState, session: &Session) -> Result<Value, ProtocolError> {
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT id, platform, display_name, state FROM channel_accounts \
-         WHERE tenant_id = ? ORDER BY created_at",
-    )
-    .bind(&session.tenant_id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(ProtocolError::internal)?;
-    let accounts: Vec<Value> = rows
-        .into_iter()
-        .map(|(id, platform, display_name, state)| {
-            json!({
-                "id": id,
-                "platform": platform,
-                "display_name": display_name,
-                "state": state,
-            })
-        })
-        .collect();
-    Ok(json!({ "accounts": accounts }))
 }
 
 /// 从 params 里取必填字符串字段。
@@ -501,16 +489,16 @@ async fn send_protocol_error(
     super::send_json(sink, &frame).await
 }
 
-/// 把中心事件转换成客户端事件帧；租户不匹配时丢弃。
-fn event_frame(tenant_id: &str, event_seq: &mut u64, event: GatewayEvent) -> Option<Value> {
+/// 把网关事件转换成客户端事件帧；只发送给创建任务的 token。
+fn event_frame(client_token_id: &str, event_seq: &mut u64, event: GatewayEvent) -> Option<Value> {
     match event {
         GatewayEvent::JobUpdated {
-            tenant_id: event_tenant,
+            client_token_id: event_token,
             job_id,
             state,
             error,
         } => {
-            if event_tenant != tenant_id {
+            if event_token != client_token_id {
                 return None;
             }
             *event_seq += 1;
@@ -519,26 +507,6 @@ fn event_frame(tenant_id: &str, event_seq: &mut u64, event: GatewayEvent) -> Opt
                 "seq": event_seq,
                 "event": "job.updated",
                 "payload": { "job_id": job_id, "state": state, "error": error },
-                "ts": now_ms(),
-            }))
-        }
-        GatewayEvent::Inbound {
-            tenant_id: event_tenant,
-            event_id,
-            account_id,
-            payload,
-        } => {
-            if event_tenant != tenant_id {
-                return None;
-            }
-            *event_seq += 1;
-            // payload 是上游 JSON 字符串；解析失败时按字符串透传。
-            let content = serde_json::from_str::<Value>(&payload).unwrap_or(Value::String(payload));
-            Some(json!({
-                "type": "event",
-                "seq": event_seq,
-                "event": "inbound.message",
-                "payload": { "event_id": event_id, "account_id": account_id, "content": content },
                 "ts": now_ms(),
             }))
         }

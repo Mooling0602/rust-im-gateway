@@ -1,5 +1,5 @@
 {
-  description = "rust-im-gateway：IM 出口代理（中心 / 节点 / WebUI）";
+  description = "rust-im-gateway：IM 出口代理（单进程网关 + WebUI）";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -68,6 +68,12 @@
       };
     });
 
+    # NixOS 用户导入这个模块后可用 services.rust-im-gateway.enable 声明式托管。
+    nixosModules.default = {pkgs, ...}: {
+      imports = [./nix/nixos-module.nix];
+      services.rust-im-gateway.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+    };
+
     apps = forAllSystems (system: {
       default = {
         type = "app";
@@ -99,6 +105,7 @@
           echo "rust-im-gateway 开发环境（Rust stable，含 clippy/rustfmt/rust-src）"
           echo "  cargo run -- server                      启动中心服务（默认 127.0.0.1:7080）"
           echo "  cargo run -- check                       打印解析后的配置"
+          echo "  cargo run -- client-token list          列出下游客户端 token"
           echo "  cargo test                               运行测试"
           echo "  cargo clippy --all-targets -- -D warnings"
           echo "  cargo fmt --all --check"

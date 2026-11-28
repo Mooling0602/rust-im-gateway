@@ -21,16 +21,32 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// 启动中心服务（HTTP、WebSocket 与 WebUI）。
+    /// 启动网关服务（HTTP、WebSocket、WebUI 与进程内通道）。
     Server,
-    /// 启动 connector 节点。
-    Node,
-    /// 启动本地 mock 节点，用于联调。
-    Mock,
     /// 打印解析后的配置。
     Check,
     /// 执行数据库迁移。
     Migrate,
     /// 生成 Argon2 密码哈希。
     HashPassword { password: String },
+    /// 管理下游客户端 token。
+    ClientToken {
+        #[command(subcommand)]
+        command: ClientTokenCommand,
+    },
+}
+
+/// `client-token` 子命令。
+#[derive(Debug, Subcommand)]
+pub enum ClientTokenCommand {
+    /// 创建一个 token；原始值只输出一次。
+    Create {
+        /// 便于识别的名称，不参与鉴权；例如 rewards-monitor。
+        #[arg(long)]
+        name: String,
+    },
+    /// 列出 token（不显示哈希）。
+    List,
+    /// 吊销一个 token；用 list 看到的 id。
+    Revoke { id: String },
 }
