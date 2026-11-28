@@ -55,7 +55,9 @@ pub struct DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            url: "sqlite://data/im-gateway.db?mode=rwc".to_owned(),
+            // HOME 不可用时退回相对路径，供不落盘的测试和纯配置校验使用。
+            url: crate::xdg::database_url()
+                .unwrap_or_else(|_| "sqlite://data/im-gateway.db?mode=rwc".to_owned()),
             max_connections: 8,
             auto_migrate: true,
         }
@@ -107,7 +109,8 @@ impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
             master_key: None,
-            master_key_file: "data/master.key".to_owned(),
+            master_key_file: crate::xdg::master_key_file()
+                .unwrap_or_else(|_| "data/master.key".to_owned()),
             bootstrap_client_token: None,
             job_ttl_secs: 604_800,
             dispatch_tick_ms: 250,

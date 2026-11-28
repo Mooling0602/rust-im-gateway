@@ -6,14 +6,9 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "im-gateway", version, about = "IM egress gateway")]
 pub struct Cli {
-    /// 配置文件路径；不存在时使用默认值。
-    #[arg(
-        long,
-        global = true,
-        env = "IM_GATEWAY_CONFIG",
-        default_value = "im-gateway.toml"
-    )]
-    pub config: PathBuf,
+    /// 配置文件路径；默认从 `$XDG_CONFIG_HOME/rust-im-gateway/im-gateway.toml` 读取，未设置时用 `$HOME/.config`。
+    #[arg(long, global = true, env = "IM_GATEWAY_CONFIG", value_name = "PATH")]
+    pub config: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Command,

@@ -1,8 +1,12 @@
+# 默认从 ${XDG_CONFIG_HOME:-$HOME/.config}/rust-im-gateway/im-gateway.toml 读取。
+# 数据库和 master.key 默认位于同一目录；下面的路径项注释掉时使用默认值。
+
 [server]
 http_addr = "127.0.0.1:7080"
 
 [database]
-url = "sqlite://data/im-gateway.db?mode=rwc"
+# 注释掉时使用 ${XDG_CONFIG_HOME:-$HOME/.config}/rust-im-gateway/im-gateway.db。
+# url = "sqlite:///absolute/path/to/im-gateway.db?mode=rwc"
 max_connections = 8
 auto_migrate = true
 
@@ -18,7 +22,8 @@ secure_cookies = false
 [gateway]
 # 生产建议用 IM_GATEWAY_MASTER_KEY 环境变量注入 base64 的 32 字节密钥。
 # master_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-master_key_file = "data/master.key"
+# 注释掉时使用 ${XDG_CONFIG_HOME:-$HOME/.config}/rust-im-gateway/master.key。
+# master_key_file = "/absolute/path/to/master.key"
 # 仅空库初始化时使用；本地脚本可固定 client token，生产不要配置。
 # bootstrap_client_token = "dev-client-token"
 job_ttl_secs = 604800

@@ -11,3 +11,4 @@ pub mod state;
 pub mod telemetry;
 pub mod timeutil;
 pub mod web;
+pub mod xdg;

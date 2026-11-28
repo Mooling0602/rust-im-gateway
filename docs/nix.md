@@ -8,7 +8,7 @@ flake 支持 `x86_64-linux`、`aarch64-linux`、`x86_64-darwin`、`aarch64-darwi
 
 | 输出 | 内容 |
 | --- | --- |
-| `devShells.<system>.default` | rust-overlay `stable.latest` 工具链（`cargo`/`rustc` 随工具链提供，附 `rust-src`、`clippy`、`rustfmt` 扩展）以及 `sqlite`、`pkg-config`、`cacert`、`just`；`shellHook` 导出 `RUST_BACKTRACE=1` 与 `SSL_CERT_FILE`，创建 `data/` 并打印常用命令 |
+| `devShells.<system>.default` | rust-overlay `stable.latest` 工具链（`cargo`/`rustc` 随工具链提供，附 `rust-src`、`clippy`、`rustfmt` 扩展）以及 `sqlite`、`pkg-config`、`cacert`、`just`；`shellHook` 导出 `RUST_BACKTRACE=1` 与 `SSL_CERT_FILE`，创建 XDG 全局目录并打印常用命令 |
 | `packages.<system>.default` | `rustPlatform.buildRustPackage` 构建的 `rust-im-gateway`；`cargoLock.lockFile = ./Cargo.lock`，`buildInputs = [ sqlite ]`，`nativeBuildInputs = [ pkg-config ]`，不依赖 openssl |
 | `apps.<system>.default` | `nix run` 直接启动网关 `server` |
 | `nixosModules.default` | NixOS 模块，声明 `services.rust-im-gateway.enable = true` 后以系统服务托管网关 |
@@ -33,7 +33,7 @@ nix develop
 
 需要更新 inputs 时执行 `nix flake update`，更新后重新按文末清单验证；不要在没有验证的情况下提交新的锁文件。
 
-`shellHook` 会导出 `RUST_BACKTRACE=1`、创建 `data/`，并提示可用命令；它不会设置或覆盖你的 `CARGO_HOME`。退出 shell 用 `exit`。
+`shellHook` 会导出 `RUST_BACKTRACE=1`、创建 `$XDG_CONFIG_HOME/rust-im-gateway`（未设置时用 `$HOME/.config/rust-im-gateway`），并提示可用命令；它不会设置或覆盖你的 `CARGO_HOME`。退出 shell 用 `exit`。
 
 使用 direnv 时，在仓库根目录执行一次 `direnv allow`，之后进入目录会自动执行 `.envrc` 中的 `use flake`；未安装 direnv 可忽略 `.envrc`，直接用 `nix develop`。
 
@@ -51,7 +51,7 @@ cargo run -- client-token --help
 cargo run -- client-token list
 ```
 
-默认读取仓库根目录的 `im-gateway.toml`（不存在时用内置默认值），SQLite 数据库默认 `data/im-gateway.db`、主密钥默认 `data/master.key`；可用 `IM_GATEWAY_CONFIG`、`IM_GATEWAY_DATABASE_URL`、`IM_GATEWAY_HTTP_ADDR` 等环境变量覆盖，完整列表见 [README](../README.md)。
+裸二进制默认读取 `$XDG_CONFIG_HOME/rust-im-gateway/im-gateway.toml`（未设置时用 `$HOME/.config`），SQLite 和主密钥也默认在该目录；可用 `IM_GATEWAY_CONFIG`、`IM_GATEWAY_DATABASE_URL`、`IM_GATEWAY_HTTP_ADDR` 等环境变量覆盖，完整列表见 [README](../README.md)。NixOS 模块例外：配置固定为 `/etc/rust-im-gateway.toml`，数据目录为 `/var/lib/rust-im-gateway`。
 
 ## 构建与运行
 

@@ -36,7 +36,12 @@ pub async fn connect(config: &Config) -> Result<SqlitePool> {
         && let Some(parent) = Path::new(path).parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        // 全局目录存放主密钥，必须保持 0700；其他显式路径沿用调用方权限。
+        if crate::xdg::global_dir().ok().as_deref() == Some(parent) {
+            crate::xdg::ensure_global_dir()?;
+        } else {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
     }
 
     let options = SqliteConnectOptions::from_str(&config.database.url)

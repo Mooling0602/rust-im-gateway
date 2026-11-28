@@ -3,7 +3,7 @@ Description=rust-im-gateway
 
 [Service]
 Type=simple
-WorkingDirectory=@REPO_DIR@
+WorkingDirectory=@APP_DIR@
 ExecStart=@BIN@ --config @CONFIG@ server
 StandardOutput=append:@LOG@
 StandardError=append:@LOG@

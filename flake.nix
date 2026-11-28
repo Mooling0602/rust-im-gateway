@@ -100,10 +100,14 @@
         shellHook = ''
           export RUST_BACKTRACE=1
           export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-          mkdir -p data
+          APP_DIR="''${XDG_CONFIG_HOME:-$HOME/.config}/rust-im-gateway"
+          [[ "$APP_DIR" == /* ]] || APP_DIR="$HOME/.config/rust-im-gateway"
+          mkdir -p "$APP_DIR"
+          chmod 0700 "$APP_DIR"
           echo ""
           echo "rust-im-gateway 开发环境（Rust stable，含 clippy/rustfmt/rust-src）"
-          echo "  cargo run -- server                      启动中心服务（默认 127.0.0.1:7080）"
+          echo "  配置与数据目录: $APP_DIR"
+          echo "  cargo run -- server                      启动网关服务（默认 127.0.0.1:7080）"
           echo "  cargo run -- check                       打印解析后的配置"
           echo "  cargo run -- client-token list          列出下游客户端 token"
           echo "  cargo test                               运行测试"
