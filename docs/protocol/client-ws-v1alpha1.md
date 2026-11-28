@@ -221,4 +221,4 @@
 
 当前代码已实现：握手、`message.send`（幂等 + 落库）、`message.status`、`account.list`、`job.updated`/`inbound.message` 事件、`ping`/`pong`。
 
-尚未实现：`account.login.start`/`account.login.poll`（WebUI 的二维码目前是占位）、`session.resync`/事件重放、`ack` 落库、`quota.inflight`/`rate_limited` 限流。客户端在 v0.1 不要依赖这些语义；后续实现后再更新本节。
+尚未实现：`account.login.start`/`account.login.poll`、`session.resync`/事件重放、`ack` 落库、`quota.inflight`/`rate_limited` 限流。客户端在 v0.1 不要依赖这些语义；后续实现后再更新本节。

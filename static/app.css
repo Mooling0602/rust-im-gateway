@@ -539,13 +539,6 @@ select:focus {
 
 /* ---------- 账号详情 ---------- */
 
-.detail-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.6fr) minmax(280px, 1fr);
-  gap: 22px;
-  align-items: start;
-}
-
 .detail-list {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -572,43 +565,7 @@ select:focus {
   overflow-wrap: anywhere;
 }
 
-.qr-panel {
-  position: sticky;
-  top: 84px;
-}
-
-.qr-box {
-  display: grid;
-  place-items: center;
-  padding: 14px;
-  border-radius: var(--radius-sm);
-  background: #ffffff;
-  border: 1px solid var(--border);
-  max-width: 260px;
-  margin: 0 auto;
-}
-
-.qr-box svg {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-
-.qr-panel .hint {
-  text-align: center;
-}
-
 /* ---------- 响应式 ---------- */
-
-@media (max-width: 860px) {
-  .detail-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .qr-panel {
-    position: static;
-  }
-}
 
 @media (max-width: 720px) {
   body {

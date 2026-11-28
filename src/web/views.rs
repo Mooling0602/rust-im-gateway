@@ -194,8 +194,6 @@ pub struct AccountsTemplate {
 pub struct AccountDetailTemplate {
     pub ctx: PageContext,
     pub account: AccountDetailView,
-    /// 占位登录二维码 SVG；生成失败时为 `None`。
-    pub qr_svg: Option<String>,
 }
 
 /// 出口任务列表。

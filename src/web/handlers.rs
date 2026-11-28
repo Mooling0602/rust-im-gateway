@@ -352,19 +352,6 @@ pub async fn account_detail(
         updated_at: format_ms(row.get("updated_at")),
     };
 
-    // 二维码只作为占位登录入口展示，真实扫码登录由节点上的 connector 完成。
-    let qr_svg = match qrcode::QrCode::new(format!("rig://account/{}", account.id)) {
-        Ok(code) => Some(
-            code.render::<qrcode::render::svg::Color<'static>>()
-                .min_dimensions(220, 220)
-                .build(),
-        ),
-        Err(err) => {
-            tracing::warn!(account_id = %account.id, %err, "failed to render account login qr");
-            None
-        }
-    };
-
     let flash = (query.created.as_deref() == Some("1")).then(|| "账号已创建。".to_owned());
     let template = AccountDetailTemplate {
         ctx: PageContext::new(
@@ -376,7 +363,6 @@ pub async fn account_detail(
             None,
         ),
         account,
-        qr_svg,
     };
     render(&template)
 }
