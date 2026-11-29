@@ -64,7 +64,7 @@ pub fn state_badge(state: &str) -> &'static str {
     match state {
         "ONLINE" | "SENT" | "ACTIVE" => "ok",
         "QUEUED" | "DISPATCHED" | "CONNECTING" => "warn",
-        "FAILED" | "OFFLINE" | "ERROR" | "EXPIRED" => "bad",
+        "FAILED" | "ERROR" | "EXPIRED" => "bad",
         _ => "muted",
     }
 }

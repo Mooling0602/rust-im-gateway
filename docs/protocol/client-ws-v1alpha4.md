@@ -1,8 +1,8 @@
-# 客户端 WebSocket 协议 v1alpha3
+# 客户端 WebSocket 协议 v1alpha4
 
 - 状态：当前版本
-- 日期：2026-11-29
-- 子协议：`im-gateway.client.v1alpha3`
+- 日期：2026-11-30
+- 子协议：`im-gateway.client.v1alpha4`
 - 传输：`ws://`（开发）或 `wss://`（生产）
 - 编码：UTF-8 JSON 文本帧
 
@@ -27,7 +27,7 @@ Authorization: Bearer <client_token>
   "type": "hello_ok",
   "payload": {
     "session_id": "019...",
-    "protocol": "im-gateway.client.v1alpha3",
+    "protocol": "im-gateway.client.v1alpha4",
     "server_time": 1790000000000,
     "heartbeat_interval_ms": 15000,
     "max_inflight": 16,
@@ -39,6 +39,8 @@ Authorization: Bearer <client_token>
 鉴权失败返回 HTTP `401`，不会升级 WebSocket。
 
 ## 2. 帧格式
+
+单帧和单条消息的原始字节上限都是 512 KiB；`content.text` 解码后仍不得超过 64 KiB。超过帧上限时网关以 WebSocket `1009` 关闭连接，超过文本上限时返回 `request.too_large`。二进制帧不使用。
 
 请求：
 
@@ -117,7 +119,7 @@ Authorization: Bearer <client_token>
 | `target` | 是 | 平台内的会话或用户标识，最长 512 字符 |
 | `content.text` | 是 | 文本内容，最大 64 KiB |
 | `idempotency_key` | 是 | 1–256 个字符；在同一 client token 内唯一 |
-| `ttl_secs` | 否 | 任务保留时间；默认取服务端 `gateway.job_ttl_secs`，不超过服务端上限 |
+| `ttl_secs` | 否 | 任务在 `QUEUED`/`DISPATCHED` 状态的最长等待时间；默认取服务端 `gateway.job_ttl_secs`，不超过服务端上限 |
 
 成功：
 
@@ -140,7 +142,13 @@ Authorization: Bearer <client_token>
 - 已配置但被禁用的路由返回 `route.unavailable`。
 - 已配置但暂时离线时仍返回 `QUEUED`；网关在 TTL 内等待通道恢复，超过 TTL 变为 `EXPIRED`。
 
-相同 client token 和相同 `idempotency_key` 重试会返回已有任务的 `job_id`，不会创建新任务。不同 token 使用相同 `idempotency_key` 互不影响。
+相同 client token 和相同 `idempotency_key` 的行为：
+
+- 已有任务处于 `QUEUED`/`DISPATCHED`/`SENT` 时返回原 `job_id` 和当前状态，不会重复入队。
+- 已有任务处于 `FAILED`/`EXPIRED` 时用同一 `job_id` 重开为 `QUEUED`，payload、路由和 TTL 以本次请求为准，`attempts` 归零。
+- 任务行被 GC 删除后，同一个 key 才可能创建新的 `job_id`；因此幂等保证有明确的服务端保留窗口。
+
+不同 token 使用相同 `idempotency_key` 互不影响。每个 token 同时处于 `QUEUED`/`DISPATCHED` 的任务数受 `max_inflight` 限制，超过时返回可重试的 `request.too_many_inflight`。
 
 ## 4. message.status
 
@@ -185,6 +193,8 @@ Authorization: Bearer <client_token>
 
 `DISPATCHED` 超时会按服务端策略重试，最多 3 次；最终结果不保证 exactly-once。
 
+终态任务（`SENT`/`FAILED`/`EXPIRED`）只保留服务端配置的短期窗口（默认 300 秒），随后整行删除，payload 密文在进入终态时即清空。窗口结束后 `message.status` 返回 `job.not_found`；客户端不应把本协议当作投递历史存储。
+
 ## 5. 事件
 
 ### job.updated
@@ -206,6 +216,25 @@ Authorization: Bearer <client_token>
 ```
 
 事件只推送给创建该任务的 client token。客户端仍应以 `message.status` 为最终依据。
+
+### session.resync
+
+事件广播积压超过服务端缓冲时，网关发送：
+
+```json
+{
+  "type": "event",
+  "seq": 3,
+  "event": "session.resync",
+  "payload": {
+    "reason": "event backlog lagged",
+    "skipped": 12
+  },
+  "ts": 1790000000200
+}
+```
+
+收到后客户端应丢弃依赖增量事件的本地任务状态，重新用 `message.status` 查询关心任务的最终状态。`skipped` 是本次丢失的事件数量；`seq` 仍按当前连接递增。
 
 ## 6. ping
 
@@ -233,6 +262,8 @@ Authorization: Bearer <client_token>
 
 也可以发送顶层 `{ "type": "ping" }`，网关返回 `{ "type": "pong", "ts": ... }`。
 
+除应用层 ping 外，网关每 `heartbeat_interval_ms`（默认 15000 毫秒）发送 WebSocket Ping 控制帧。客户端必须按要求回复 Pong；连续 45 秒没有收到任何入站帧时，网关以 `1001` 关闭连接。客户端的 WebSocket 库通常会自动回复 Ping，不需要业务代码处理。
+
 ## 7. 错误码
 
 | 错误码 | 可重试 | 说明 |
@@ -240,10 +271,13 @@ Authorization: Bearer <client_token>
 | `auth.invalid_token` | 否 | token 无效或已吊销 |
 | `request.invalid` | 否 | 字段缺失或格式错误 |
 | `request.too_large` | 否 | 内容超过 64 KiB |
+| `request.too_many_inflight` | 是 | 当前 token 的排队/下发任务达到 `max_inflight` |
 | `route.not_found` | 否 | `platform/account` 未配置 |
 | `route.unavailable` | 是 | 路由已配置但被禁用 |
 | `job.not_found` | 否 | 任务不存在或不属于当前 token |
 | `internal.error` | 是 | 未知内部错误 |
+
+`auth.invalid_token` 会先返回错误结果帧，然后关闭连接；客户端必须换用有效 token 重新建连。
 
 ## 8. 范围说明
 
@@ -256,4 +290,5 @@ Authorization: Bearer <client_token>
 
 | 版本 | 日期 | 变更 |
 | --- | --- | --- |
+| v1alpha4 | 2026-11-30 | 加入帧上限、心跳、inflight 限制、终态保留、幂等重开和 `session.resync`；明确吊销后关闭连接 |
 | v1alpha3 | 2026-11-29 | 新基线：去掉账号、租户、节点；客户端按 platform/account 选择网关配置的通道 |

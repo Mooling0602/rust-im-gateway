@@ -10,6 +10,7 @@ use crate::{
     bootstrap,
     cli::ClientTokenCommand,
     config::Config,
+    hash::sha256_hex,
     timeutil::{format_ms, now_ms},
 };
 
@@ -65,7 +66,7 @@ pub async fn create_token(pool: &SqlitePool, name: &str) -> Result<CreatedToken>
     sqlx::query("INSERT INTO client_tokens (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)")
         .bind(&id)
         .bind(&name)
-        .bind(bootstrap::sha256_hex(&token))
+        .bind(sha256_hex(&token))
         .bind(now)
         .execute(pool)
         .await
@@ -227,7 +228,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .expect("load hash");
-        assert_eq!(stored_hash, bootstrap::sha256_hex(&created.token));
+        assert_eq!(stored_hash, sha256_hex(&created.token));
         assert_ne!(stored_hash, created.token);
 
         let tokens = list_tokens(&pool).await.expect("list tokens");

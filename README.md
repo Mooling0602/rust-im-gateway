@@ -3,8 +3,8 @@
 IM 出口代理。网关进程直接连接上游 IM 通道、独占凭据与会话，下游服务只用 client token 连接一条 WebSocket，并按平台和账号提交出口消息。
 
 - 状态：v0.1 开发中；当前只实现进程内 mock 通道，真实上游 adapter 待实现。
-- 对外契约：[客户端 WebSocket 协议 v1alpha3](docs/protocol/client-ws-v1alpha3.md)。项目不提供官方客户端或 SDK，任何语言都可以按协议实现客户端。
-- 架构决策：[ADR 0005](docs/decisions/0005-xdg-global-paths.md)（XDG 路径）、[ADR 0004](docs/decisions/0004-nixos-module.md)（NixOS 部署）、[ADR 0003](docs/decisions/0003-in-process-channels.md)（当前）、[ADR 0002](docs/decisions/0002-egress-proxy-pivot.md)（历史）、[ADR 0001](docs/decisions/0001-center-gateway-architecture.md)（历史）。
+- 对外契约：[客户端 WebSocket 协议 v1alpha4](docs/protocol/client-ws-v1alpha4.md)。项目不提供官方客户端或 SDK，任何语言都可以按协议实现客户端。
+- 架构决策：[ADR 0006](docs/decisions/0006-job-retention-and-idempotency.md)（任务保留/幂等）、[ADR 0005](docs/decisions/0005-xdg-global-paths.md)（XDG 路径）、[ADR 0004](docs/decisions/0004-nixos-module.md)（NixOS 部署）、[ADR 0003](docs/decisions/0003-in-process-channels.md)（当前）、[ADR 0002](docs/decisions/0002-egress-proxy-pivot.md)（历史）、[ADR 0001](docs/decisions/0001-center-gateway-architecture.md)（历史）。
 
 ## 架构
 
@@ -19,7 +19,7 @@ IM 出口代理。网关进程直接连接上游 IM 通道、独占凭据与会�
 - adapter 直接连接上游平台，凭据和会话只在网关进程内；没有独立 node/connector 进程。
 - 客户端建连只用 client token；`message.send` 用 `(platform, account)` 选择已配置通道。
 - 不维护账号池、租户、租约或 fencing token；通道来自配置，WebUI 只读展示状态。
-- 出口任务密文落库，带 TTL 与幂等键；投递完成或过期后删除，不保存聊天历史。
+- 出口任务密文落库，带 TTL 与幂等键；进入终态后清空密文，并在短期保留窗口结束后删除整行，不保存聊天历史。
 
 ## 快速开始
 
@@ -32,7 +32,7 @@ cargo run -- server
 
 首次启动会在全局目录创建 `im-gateway.db`、`master.key`，并打印一次性 bootstrap client token。打开 `http://127.0.0.1:7080/ui` 查看通道和任务；未配置管理员密码时也会打印一次性 WebUI 密码。
 
-示例配置内置两个 mock 通道 `mock/mock-a` 和 `mock/mock-b`。用任意语言的 WebSocket 客户端连接 `ws://127.0.0.1:7080/v1/connect`，在 `Authorization: Bearer <client_token>` 中带上 token，按[协议文档](docs/protocol/client-ws-v1alpha3.md)发送 `message.send`。
+示例配置内置两个 mock 通道 `mock/mock-a` 和 `mock/mock-b`。用任意语言的 WebSocket 客户端连接 `ws://127.0.0.1:7080/v1/connect`，在 `Authorization: Bearer <client_token>` 中带上 token，按[协议文档](docs/protocol/client-ws-v1alpha4.md)发送 `message.send`。
 
 ## 后台运行
 
@@ -77,6 +77,8 @@ cp im-gateway.example.toml "$APP_DIR/im-gateway.toml"
 cargo run -- check
 ```
 
+`check` 输出会脱敏主密钥、管理员口令、bootstrap token 和通道 `options`，可以安全贴到排障记录中。
+
 示例配置省略了数据库和主密钥路径，默认使用同一全局目录。若配置里显式写相对路径，仍相对于当前工作目录；要从任意目录运行，请写绝对路径。
 
 通道示例：
@@ -95,10 +97,11 @@ enabled = true
 生成管理员密码哈希：
 
 ```sh
-cargo run -- hash-password 'your-password'
+read -rsp 'Password: ' PASSWORD; echo
+printf '%s' "$PASSWORD" | cargo run -- hash-password
 ```
 
-当前是早期开发基线，不提供历史数据库、旧协议或旧配置的自动迁移；升级时删除全局目录里的 `im-gateway.db` 后重新启动即可。
+当前是早期开发基线。协议 v1alpha4 是破坏性升级，旧客户端需要更新子协议；数据库会通过 sqlx 自动应用 0002 索引迁移，升级前仍建议备份 `im-gateway.db` 与 `master.key`。
 
 ### 从仓库旧布局迁移
 

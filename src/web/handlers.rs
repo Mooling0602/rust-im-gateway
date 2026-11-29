@@ -10,6 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 use sqlx::Row;
+use std::time::Instant;
 use uuid::Uuid;
 
 use crate::{
@@ -105,8 +106,23 @@ pub async fn login_submit(
     };
     let user = form.user.as_deref().unwrap_or_default().trim();
     let password = form.password.as_deref().unwrap_or_default();
+    let now = Instant::now();
+    if let Some(retry_after) = state.login_throttle.retry_after(now) {
+        return Err(AppError::TooManyRequests {
+            retry_after: retry_after.as_secs().max(1),
+        });
+    }
 
     if !auth::verify_admin_password(&state.config.webui, user, password) {
+        let _ = state.login_throttle.record_failure(now);
+        audit(
+            &state,
+            "anonymous",
+            "webui.login_failed",
+            Some(user),
+            Some("invalid credentials".to_owned()),
+        )
+        .await;
         tracing::warn!(user = %user, "webui login rejected");
         let template = login_template(
             &state,
@@ -116,6 +132,7 @@ pub async fn login_submit(
         return render_status(StatusCode::UNAUTHORIZED, &template);
     }
 
+    state.login_throttle.record_success();
     let (raw_token, session) = auth::create_session(&state, &state.config.webui.admin_user).await?;
     audit(&state, &session.admin_user, "webui.login", None, None).await;
     let cookie = auth::session_cookie(

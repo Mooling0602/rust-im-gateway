@@ -14,7 +14,8 @@ auto_migrate = true
 enabled = true
 title = "rust-im-gateway"
 admin_user = "admin"
-# 用 `cargo run -- hash-password '...'` 生成后填入；未配置时启动会生成一次性密码。
+# 从 stdin 读取口令：`read -rsp 'Password: ' P; echo; printf '%s' "$P" | cargo run -- hash-password`
+# 生成后填入；未配置时启动会生成一次性密码。
 # admin_password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."
 session_ttl_secs = 86400
 secure_cookies = false
@@ -27,6 +28,8 @@ secure_cookies = false
 # 仅空库初始化时使用；本地脚本可固定 client token，生产不要配置。
 # bootstrap_client_token = "dev-client-token"
 job_ttl_secs = 604800
+# 终态任务保留时长；到期后删除整行，默认 300 秒。
+terminal_retention_secs = 300
 dispatch_tick_ms = 250
 max_inflight_per_client = 16
 

@@ -3,7 +3,7 @@
 //! 主密钥来自配置 `gateway.master_key`（base64 32 字节）或 `gateway.master_key_file`；
 //! 文件不存在时生成新密钥并以 0600 权限保存。
 
-use std::{fs, path::Path};
+use std::{fs, io::Write, path::Path};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -92,6 +92,7 @@ fn decode_key(raw: &str) -> Result<[u8; 32]> {
 
 fn load_or_create_key_file(path: &Path) -> Result<[u8; 32]> {
     if path.exists() {
+        ensure_key_permissions(path)?;
         let raw = fs::read_to_string(path)
             .with_context(|| format!("read master key {}", path.display()))?;
         return decode_key(&raw).with_context(|| format!("parse master key {}", path.display()));
@@ -102,16 +103,41 @@ fn load_or_create_key_file(path: &Path) -> Result<[u8; 32]> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    fs::write(path, STANDARD.encode(key))
-        .with_context(|| format!("write master key {}", path.display()))?;
+    let encoded = STANDARD.encode(key);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod master key {}", path.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create master key {}", path.display()))?;
+    file.write_all(encoded.as_bytes())
+        .with_context(|| format!("write master key {}", path.display()))?;
     tracing::warn!(path = %path.display(), "generated new master key; back it up");
     Ok(key)
+}
+
+#[cfg(unix)]
+fn ensure_key_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata =
+        fs::metadata(path).with_context(|| format!("stat master key {}", path.display()))?;
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod master key {}", path.display()))?;
+        tracing::warn!(path = %path.display(), "tightened master key permissions to 0600");
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_key_permissions(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -137,5 +163,17 @@ mod tests {
                 .open(b"job-2", &sealed.nonce, &sealed.ciphertext)
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_key_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!("im-gateway-key-{}", uuid::Uuid::now_v7()));
+        let _ = load_or_create_key_file(&path).expect("create key");
+        let mode = fs::metadata(&path).expect("stat key").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        fs::remove_file(&path).expect("remove key");
     }
 }

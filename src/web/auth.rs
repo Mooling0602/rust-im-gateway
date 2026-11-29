@@ -10,9 +10,9 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
-    bootstrap::sha256_hex,
     config::{self, WebUiConfig, verify_password},
     error::AppError,
+    hash::sha256_hex,
     state::AppState,
     timeutil::now_ms,
 };

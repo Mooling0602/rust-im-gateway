@@ -23,7 +23,7 @@ pub enum Command {
     /// 执行数据库迁移。
     Migrate,
     /// 生成 Argon2 密码哈希。
-    HashPassword { password: String },
+    HashPassword,
     /// 管理下游客户端 token。
     ClientToken {
         #[command(subcommand)]

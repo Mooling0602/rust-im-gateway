@@ -13,13 +13,28 @@ use super::{ChannelAdapter, SendOutcome};
 pub struct MockAdapter {
     platform: String,
     account: String,
+    delay: Duration,
+    fail: bool,
 }
 
 impl MockAdapter {
     pub fn new(config: ChannelConfig) -> Self {
+        let delay_ms = config
+            .options
+            .get("delay_ms")
+            .and_then(toml::Value::as_integer)
+            .unwrap_or(20)
+            .clamp(0, 5_000);
+        let fail = config
+            .options
+            .get("fail")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
         Self {
             platform: config.platform,
             account: config.account,
+            delay: Duration::from_millis(delay_ms as u64),
+            fail,
         }
     }
 }
@@ -28,7 +43,7 @@ impl MockAdapter {
 impl ChannelAdapter for MockAdapter {
     async fn send(&self, target: &str, _payload: &[u8]) -> Result<SendOutcome> {
         // 模拟上游发送耗时，避免退化成同步回包。
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(self.delay).await;
         tracing::info!(
             platform = %self.platform,
             account = %self.account,
@@ -36,8 +51,10 @@ impl ChannelAdapter for MockAdapter {
             "mock channel sent"
         );
         Ok(SendOutcome {
-            ok: true,
-            detail: None,
+            ok: !self.fail,
+            detail: self
+                .fail
+                .then(|| "mock adapter configured to fail".to_owned()),
         })
     }
 }

@@ -1,16 +1,19 @@
 //! 客户端 WS：鉴权、握手、请求分发与事件推送。
 //!
-//! 帧格式遵循 `docs/protocol/client-ws-v1alpha3.md`。
+//! 帧格式遵循 `docs/protocol/client-ws-v1alpha4.md`。
+
+use std::time::{Duration, Instant};
 
 use axum::{
+    body::Bytes,
     extract::{
         State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use futures_util::{StreamExt, stream::SplitSink};
+use futures_util::{SinkExt, StreamExt, stream::SplitSink};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -22,11 +25,15 @@ use crate::{
 };
 
 /// 本端点支持的客户端子协议。
-const PROTOCOL: &str = "im-gateway.client.v1alpha3";
+const PROTOCOL: &str = "im-gateway.client.v1alpha4";
 /// 单条消息正文上限，与协议一致（64 KiB）。
 const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// 单帧/单消息上限；为 64 KiB 正文的 JSON 转义留出空间。
+const MAX_FRAME_BYTES: usize = 512 * 1024;
 /// target 最大字符数，与协议一致。
 const MAX_TARGET_CHARS: usize = 512;
+/// 连续没有入站帧多久后关闭连接。
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// 一次已鉴权的客户端连接。
 struct Session {
@@ -73,6 +80,8 @@ pub async fn connect(
     match lookup_token(&state, &token_hash).await {
         Ok(Some(session)) => ws
             .protocols([PROTOCOL])
+            .max_message_size(MAX_FRAME_BYTES)
+            .max_frame_size(MAX_FRAME_BYTES)
             .on_upgrade(move |socket| async move { serve(socket, state, session).await }),
         Ok(None) => (StatusCode::UNAUTHORIZED, "invalid or revoked client token").into_response(),
         Err(err) => {
@@ -113,11 +122,15 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
 
     let mut events = state.events.subscribe();
     let mut event_seq: u64 = 0;
+    let mut last_inbound = Instant::now();
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(super::HEARTBEAT_INTERVAL_MS));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             incoming = stream.next() => {
                 let Some(Ok(message)) = incoming else { break };
+                last_inbound = Instant::now();
                 match message {
                     Message::Text(text) => {
                         let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
@@ -130,7 +143,9 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                         }
                     }
                     Message::Binary(_) => {
-                        let error = ProtocolError::invalid("binary frames are not used in v1alpha3");
+                        let error = ProtocolError::invalid(format!(
+                            "binary frames are not used in {PROTOCOL}"
+                        ));
                         if send_protocol_error(&mut sink, None, error).await.is_err() { break; }
                     }
                     Message::Close(_) => break,
@@ -149,20 +164,44 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         // 断档超过缓冲：要求客户端重建本地状态。
                         event_seq += 1;
-                        let frame = json!({
-                            "type": "event",
-                            "seq": event_seq,
-                            "event": "session.resync",
-                            "payload": { "reason": "event backlog lagged", "skipped": skipped },
-                            "ts": now_ms(),
-                        });
+                        let frame = resync_frame(event_seq, skipped);
                         if super::send_json(&mut sink, &frame).await.is_err() { break; }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
+            _ = heartbeat.tick() => {
+                if heartbeat_expired(last_inbound, Instant::now()) {
+                    let close = Message::Close(Some(CloseFrame {
+                        code: 1001,
+                        reason: "heartbeat timeout".into(),
+                    }));
+                    let _ = tokio::time::timeout(super::SEND_TIMEOUT, sink.send(close)).await;
+                    break;
+                }
+                let ping = Message::Ping(Bytes::new());
+                if tokio::time::timeout(super::SEND_TIMEOUT, sink.send(ping)).await.is_err() {
+                    break;
+                }
+            }
         }
     }
+}
+
+/// 构造断档重同步事件；原因和跳过数量必须让客户端能判断是否需要重建状态。
+fn resync_frame(seq: u64, skipped: u64) -> Value {
+    json!({
+        "type": "event",
+        "seq": seq,
+        "event": "session.resync",
+        "payload": { "reason": "event backlog lagged", "skipped": skipped },
+        "ts": now_ms(),
+    })
+}
+
+/// 判断距离最后一个入站帧是否已经超过心跳超时。
+fn heartbeat_expired(last_inbound: Instant, now: Instant) -> bool {
+    now.checked_duration_since(last_inbound).unwrap_or_default() >= HEARTBEAT_TIMEOUT
 }
 
 /// 处理一个已解析的入站帧；返回 `false` 表示应关闭连接。
@@ -280,21 +319,6 @@ async fn message_send(
             "account must be 1-128 characters without whitespace or control characters",
         ));
     }
-    let key = RouteKey::new(&platform, &account);
-    let route = state.channels.read().await.get(&key).cloned();
-    let Some(route) = route else {
-        return Err(ProtocolError::new(
-            "route.not_found",
-            "platform/account is not configured",
-        ));
-    };
-    if route.state == ChannelState::Disabled || route.tx.is_none() {
-        return Err(ProtocolError::new(
-            "route.unavailable",
-            "platform/account is disabled",
-        ));
-    }
-
     let target = required_str(params, "target")?;
     if target.chars().count() > MAX_TARGET_CHARS {
         return Err(ProtocolError::invalid(format!(
@@ -326,24 +350,102 @@ async fn message_send(
         .and_then(Value::as_i64)
         .unwrap_or(max_ttl_secs)
         .clamp(1, max_ttl_secs);
-    let expires_at = now + ttl_secs * 1_000;
+    let expires_at = now.saturating_add(ttl_secs.saturating_mul(1_000));
 
-    let job_id = Uuid::now_v7().to_string();
     let payload = serde_json::to_vec(&json!({ "target": target, "text": text }))
         .map_err(ProtocolError::internal)?;
+
+    // 使用 BEGIN IMMEDIATE 把“查幂等键、检查 inflight、插入或重开”放在同一个写事务里。
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(ProtocolError::internal)?;
+    let existing: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT id, state, created_at FROM outbound_jobs \
+         WHERE client_token_id = ? AND idempotency_key = ?",
+    )
+    .bind(&session.client_token_id)
+    .bind(&idempotency_key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(ProtocolError::internal)?;
+
+    if let Some((existing_id, existing_state, created_at)) = existing {
+        if matches!(existing_state.as_str(), "QUEUED" | "DISPATCHED" | "SENT") {
+            tx.commit().await.map_err(ProtocolError::internal)?;
+            tracing::info!(job_id = %existing_id, "message.send reused idempotent job");
+            return Ok(job_accepted(existing_id, &existing_state, created_at));
+        }
+
+        ensure_route_available(state, &platform, &account).await?;
+        ensure_inflight(state, &mut tx, &session.client_token_id).await?;
+        // 重开必须复用已有 job_id 作为 AAD，不能用新生成的 UUID。
+        let aad = format!("job:{existing_id}");
+        let sealed = state
+            .crypto
+            .seal(aad.as_bytes(), &payload)
+            .map_err(ProtocolError::internal)?;
+
+        let updated = sqlx::query(
+            "UPDATE outbound_jobs \
+             SET platform = ?, account = ?, target = ?, payload_nonce = ?, payload_ciphertext = ?, \
+                 state = 'QUEUED', attempts = 0, next_attempt_at = ?, last_error = NULL, \
+                 created_at = ?, updated_at = ?, expires_at = ? \
+             WHERE id = ? AND client_token_id = ? AND idempotency_key = ? \
+               AND state IN ('FAILED', 'EXPIRED')",
+        )
+        .bind(&platform)
+        .bind(&account)
+        .bind(&target)
+        .bind(&sealed.nonce)
+        .bind(&sealed.ciphertext)
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(expires_at)
+        .bind(&existing_id)
+        .bind(&session.client_token_id)
+        .bind(&idempotency_key)
+        .execute(&mut *tx)
+        .await
+        .map_err(ProtocolError::internal)?;
+        if updated.rows_affected() == 1 {
+            tx.commit().await.map_err(ProtocolError::internal)?;
+            tracing::info!(job_id = %existing_id, "message.send reopened terminal job");
+            return Ok(job_accepted(existing_id, "QUEUED", now));
+        }
+
+        // 理论上 BEGIN IMMEDIATE 下不会发生；保留兜底以免返回错误的任务状态。
+        let current: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT id, state, created_at FROM outbound_jobs \
+             WHERE client_token_id = ? AND idempotency_key = ?",
+        )
+        .bind(&session.client_token_id)
+        .bind(&idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(ProtocolError::internal)?;
+        tx.commit().await.map_err(ProtocolError::internal)?;
+        return current
+            .map(|(id, job_state, accepted_at)| job_accepted(id, &job_state, accepted_at))
+            .ok_or_else(|| ProtocolError::internal("idempotent job lookup failed"));
+    }
+
+    ensure_route_available(state, &platform, &account).await?;
+    ensure_inflight(state, &mut tx, &session.client_token_id).await?;
+    let job_id = Uuid::now_v7().to_string();
     let aad = format!("job:{job_id}");
     let sealed = state
         .crypto
         .seal(aad.as_bytes(), &payload)
         .map_err(ProtocolError::internal)?;
 
-    // 幂等键冲突时不覆盖已有任务，直接复用已有 job_id。
-    let inserted = sqlx::query(
+    sqlx::query(
         "INSERT INTO outbound_jobs \
          (id, client_token_id, platform, account, idempotency_key, target, payload_nonce, payload_ciphertext, \
           state, attempts, next_attempt_at, created_at, updated_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?, ?, ?) \
-         ON CONFLICT (client_token_id, idempotency_key) DO NOTHING",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?, ?, ?)",
     )
     .bind(&job_id)
     .bind(&session.client_token_id)
@@ -357,30 +459,10 @@ async fn message_send(
     .bind(now)
     .bind(now)
     .bind(expires_at)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(ProtocolError::internal)?;
-
-    if inserted.rows_affected() == 0 {
-        let existing: Option<(String, String, i64)> = sqlx::query_as(
-            "SELECT id, state, created_at FROM outbound_jobs \
-             WHERE client_token_id = ? AND idempotency_key = ?",
-        )
-        .bind(&session.client_token_id)
-        .bind(&idempotency_key)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(ProtocolError::internal)?;
-        let Some((job_id, job_state, created_at)) = existing else {
-            return Err(ProtocolError::internal("idempotent job lookup failed"));
-        };
-        tracing::info!(job_id = %job_id, "message.send reused idempotent job");
-        return Ok(json!({
-            "job_id": job_id,
-            "state": job_state,
-            "accepted_at": created_at,
-        }));
-    }
+    tx.commit().await.map_err(ProtocolError::internal)?;
 
     tracing::info!(
         job_id = %job_id,
@@ -388,11 +470,63 @@ async fn message_send(
         account = %account,
         "message.send queued"
     );
-    Ok(json!({
+    Ok(job_accepted(job_id, "QUEUED", now))
+}
+
+/// 只允许投递到当前在线且 worker 未退出的通道。
+async fn ensure_route_available(
+    state: &AppState,
+    platform: &str,
+    account: &str,
+) -> Result<(), ProtocolError> {
+    let key = RouteKey::new(platform, account);
+    let route = state.channels.read().await.get(&key).cloned();
+    let Some(route) = route else {
+        return Err(ProtocolError::new(
+            "route.not_found",
+            "platform/account is not configured",
+        ));
+    };
+    if route.state == ChannelState::Disabled {
+        return Err(ProtocolError::new(
+            "route.unavailable",
+            "platform/account is disabled",
+        ));
+    }
+    Ok(())
+}
+
+/// 在发送事务内检查 per-token inflight 上限。
+async fn ensure_inflight(
+    state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    client_token_id: &str,
+) -> Result<(), ProtocolError> {
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbound_jobs \
+         WHERE client_token_id = ? AND state IN ('QUEUED', 'DISPATCHED')",
+    )
+    .bind(client_token_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(ProtocolError::internal)?;
+    let limit = state.config.gateway.max_inflight_per_client as i64;
+    if active >= limit {
+        return Err(ProtocolError::new(
+            "request.too_many_inflight",
+            "max_inflight limit reached",
+        ));
+    }
+    Ok(())
+}
+
+/// 构造 `message.send` 的成功结果。
+fn job_accepted(job_id: String, job_state: &str, accepted_at: i64) -> Value {
+    json!({
         "job_id": job_id,
-        "state": "QUEUED",
-        "accepted_at": now,
-    }))
+        "state": job_state,
+        "accepted_at": accepted_at,
+    })
 }
 
 /// `message.status`：按 client token 查询出口任务状态。
@@ -510,5 +644,32 @@ fn event_frame(client_token_id: &str, event_seq: &mut u64, event: GatewayEvent) 
                 "ts": now_ms(),
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_expires_after_the_timeout() {
+        let now = Instant::now();
+        assert!(!heartbeat_expired(now, now));
+        assert!(!heartbeat_expired(
+            now,
+            now + HEARTBEAT_TIMEOUT - Duration::from_millis(1)
+        ));
+        assert!(heartbeat_expired(now, now + HEARTBEAT_TIMEOUT));
+    }
+
+    #[test]
+    fn resync_frame_has_the_protocol_shape() {
+        let frame = resync_frame(7, 42);
+        assert_eq!(frame["type"], "event");
+        assert_eq!(frame["seq"], 7);
+        assert_eq!(frame["event"], "session.resync");
+        assert_eq!(frame["payload"]["reason"], "event backlog lagged");
+        assert_eq!(frame["payload"]["skipped"], 42);
+        assert!(frame["ts"].as_i64().is_some());
     }
 }

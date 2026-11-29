@@ -1,11 +1,17 @@
 //! 进程内共享状态：数据库、加密器、事件总线与通道注册表。
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+};
 
 use sqlx::SqlitePool;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
-use crate::{config::Config, crypto::Crypto};
+use crate::{config::Config, crypto::Crypto, throttle::LoginThrottle};
 
 /// 客户端路由键：平台 + 上游账号。
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -29,8 +35,6 @@ impl RouteKey {
 pub enum ChannelState {
     /// 可接收任务。
     Online,
-    /// 已配置但暂不可用。
-    Offline,
     /// 已配置但被禁用。
     Disabled,
     /// 适配器启动或运行失败。
@@ -42,7 +46,6 @@ impl ChannelState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Online => "ONLINE",
-            Self::Offline => "OFFLINE",
             Self::Disabled => "DISABLED",
             Self::Error => "ERROR",
         }
@@ -68,6 +71,7 @@ pub enum ChannelCommand {
     Send {
         job_id: String,
         client_token_id: String,
+        attempt: i64,
         target: String,
         payload: Vec<u8>,
     },
@@ -85,6 +89,21 @@ pub enum GatewayEvent {
     },
 }
 
+/// 进程内解耦的健康标记；由后台任务更新，由 `/readyz` 读取。
+#[derive(Default)]
+pub struct Health {
+    /// dispatcher 最近一次完成 tick 的 Unix 毫秒时间；0 表示尚未启动。
+    pub dispatcher_last_tick_ms: AtomicI64,
+}
+
+impl Health {
+    /// 记录 dispatcher 的一次 tick。
+    pub fn mark_dispatcher_tick(&self, now_ms: i64) {
+        self.dispatcher_last_tick_ms
+            .store(now_ms, Ordering::Relaxed);
+    }
+}
+
 /// axum handler 共享状态。
 #[derive(Clone)]
 pub struct AppState {
@@ -93,6 +112,10 @@ pub struct AppState {
     pub crypto: Arc<Crypto>,
     pub events: broadcast::Sender<GatewayEvent>,
     pub channels: Arc<RwLock<HashMap<RouteKey, ChannelHandle>>>,
+    /// WebUI 登录失败退避；只由 WebUI handler 使用。
+    pub login_throttle: Arc<LoginThrottle>,
+    /// 后台任务健康标记。
+    pub health: Arc<Health>,
 }
 
 impl AppState {
@@ -104,6 +127,8 @@ impl AppState {
             crypto: Arc::new(crypto),
             events,
             channels: Arc::new(RwLock::new(HashMap::new())),
+            login_throttle: Arc::new(LoginThrottle::new()),
+            health: Arc::new(Health::default()),
         }
     }
 }

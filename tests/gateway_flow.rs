@@ -19,11 +19,11 @@ use tokio_tungstenite::{
 use uuid::Uuid;
 
 use rust_im_gateway::{
-    bootstrap::sha256_hex,
     channel,
     config::{ChannelConfig, Config},
     crypto::Crypto,
     gateway,
+    hash::sha256_hex,
     state::AppState,
     timeutil::now_ms,
 };
@@ -43,6 +43,11 @@ struct TestCenter {
 impl TestCenter {
     /// 建库、插入 token、启动两个 mock 通道与网关。
     async fn start() -> Result<Self> {
+        Self::start_with(|_| {}).await
+    }
+
+    /// 与 [`Self::start`] 相同，但允许测试覆盖配置。
+    async fn start_with(configure: impl FnOnce(&mut Config)) -> Result<Self> {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -79,6 +84,7 @@ impl TestCenter {
             channel_config("mock-b", true),
             channel_config("disabled", false),
         ];
+        configure(&mut config);
 
         let state = AppState::new(config, pool.clone(), Crypto::from_key([7u8; 32]));
         channel::start_all(&state).await?;
@@ -304,6 +310,313 @@ async fn dispatcher_retries_and_expires_jobs() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_job_is_reopened_with_the_same_job_id() -> Result<()> {
+    let center = TestCenter::start().await?;
+    let crypto = Crypto::from_key([7u8; 32]);
+    let now = now_ms();
+    let job_id = seed_job(
+        &center,
+        &crypto,
+        "mock-a",
+        "FAILED",
+        1,
+        now,
+        now + 3_600_000,
+    )
+    .await?;
+
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let params = json!({
+        "platform": PLATFORM,
+        "account": "mock-a",
+        "target": "chat-1",
+        "content": { "text": "retry after failure" },
+        "idempotency_key": job_id,
+    });
+    send_request(&mut client, "message.send", params).await?;
+    let accepted = recv_result(&mut client).await?;
+    assert_eq!(accepted["ok"], true, "message.send rejected: {accepted}");
+    assert_eq!(accepted["result"]["job_id"], job_id);
+    assert_eq!(accepted["result"]["state"], "QUEUED");
+
+    wait_job_state(&center.pool, &job_id, "SENT").await?;
+    let (attempts, nonce_len, ciphertext_len): (i64, i64, i64) = sqlx::query_as(
+        "SELECT attempts, length(payload_nonce), length(payload_ciphertext) \
+         FROM outbound_jobs WHERE id = ?",
+    )
+    .bind(&job_id)
+    .fetch_one(&center.pool)
+    .await?;
+    assert_eq!(attempts, 1);
+    assert_eq!((nonce_len, ciphertext_len), (0, 0));
+
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sent_job_remains_idempotent() -> Result<()> {
+    let center = TestCenter::start().await?;
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let params = json!({
+        "platform": PLATFORM,
+        "account": "mock-a",
+        "target": "chat-1",
+        "content": { "text": "already sent" },
+        "idempotency_key": "sent-key",
+    });
+    send_request(&mut client, "message.send", params.clone()).await?;
+    let accepted = recv_result(&mut client).await?;
+    let job_id = accepted["result"]["job_id"]
+        .as_str()
+        .context("missing job_id")?
+        .to_owned();
+    wait_job_state(&center.pool, &job_id, "SENT").await?;
+
+    send_request(&mut client, "message.send", params).await?;
+    let duplicate = recv_result(&mut client).await?;
+    assert_eq!(duplicate["ok"], true);
+    assert_eq!(duplicate["result"]["job_id"], job_id);
+    assert_eq!(duplicate["result"]["state"], "SENT");
+
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inflight_limit_is_enforced_per_token() -> Result<()> {
+    let center = TestCenter::start_with(|config| {
+        config.gateway.max_inflight_per_client = 1;
+    })
+    .await?;
+    let crypto = Crypto::from_key([7u8; 32]);
+    let now = now_ms();
+    let active = seed_job(
+        &center,
+        &crypto,
+        "disabled",
+        "QUEUED",
+        0,
+        now,
+        now + 3_600_000,
+    )
+    .await?;
+
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let params = json!({
+        "platform": PLATFORM,
+        "account": "mock-a",
+        "target": "chat-1",
+        "content": { "text": "over limit" },
+        "idempotency_key": "inflight-key",
+    });
+    send_request(&mut client, "message.send", params.clone()).await?;
+    let rejected = recv_result(&mut client).await?;
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["error"]["code"], "request.too_many_inflight");
+
+    sqlx::query("UPDATE outbound_jobs SET state = 'EXPIRED' WHERE id = ?")
+        .bind(&active)
+        .execute(&center.pool)
+        .await?;
+    send_request(&mut client, "message.send", params).await?;
+    let accepted = recv_result(&mut client).await?;
+    assert_eq!(accepted["ok"], true, "message.send rejected: {accepted}");
+    let job_id = accepted["result"]["job_id"]
+        .as_str()
+        .context("missing job_id")?
+        .to_owned();
+    wait_job_state(&center.pool, &job_id, "SENT").await?;
+
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_jobs_are_collected() -> Result<()> {
+    let center = TestCenter::start_with(|config| {
+        config.gateway.terminal_retention_secs = 0;
+    })
+    .await?;
+    let crypto = Crypto::from_key([7u8; 32]);
+    let now = now_ms();
+    let terminal = seed_job(
+        &center,
+        &crypto,
+        "mock-a",
+        "SENT",
+        1,
+        now - 1_000,
+        now + 3_600_000,
+    )
+    .await?;
+    let active = seed_job(
+        &center,
+        &crypto,
+        "disabled",
+        "QUEUED",
+        0,
+        now,
+        now + 3_600_000,
+    )
+    .await?;
+
+    wait_job_missing(&center.pool, &terminal).await?;
+    let (active_exists,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM outbound_jobs WHERE id = ?")
+            .bind(&active)
+            .fetch_one(&center.pool)
+            .await?;
+    assert_eq!(active_exists, 1, "active jobs must survive GC");
+
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_text_is_rejected() -> Result<()> {
+    let center = TestCenter::start().await?;
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let params = json!({
+        "platform": PLATFORM,
+        "account": "mock-a",
+        "target": "chat-1",
+        "content": { "text": "x".repeat(64 * 1024 + 1) },
+        "idempotency_key": "too-large",
+    });
+    send_request(&mut client, "message.send", params).await?;
+    let rejected = recv_result(&mut client).await?;
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["error"]["code"], "request.too_large");
+
+    send_request(&mut client, "ping", json!({})).await?;
+    let pong = recv_result(&mut client).await?;
+    assert_eq!(pong["ok"], true, "connection should remain usable");
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fast_failure_result_is_not_lost() -> Result<()> {
+    let center = TestCenter::start_with(|config| {
+        config.channels[0]
+            .options
+            .insert("delay_ms".to_owned(), toml::Value::Integer(0));
+        config.channels[0]
+            .options
+            .insert("fail".to_owned(), toml::Value::Boolean(true));
+    })
+    .await?;
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let params = json!({
+        "platform": PLATFORM,
+        "account": "mock-a",
+        "target": "chat-1",
+        "content": { "text": "fast failure" },
+        "idempotency_key": "fast-failure",
+    });
+    send_request(&mut client, "message.send", params).await?;
+    let accepted = recv_result(&mut client).await?;
+    let job_id = accepted["result"]["job_id"]
+        .as_str()
+        .context("missing job_id")?
+        .to_owned();
+    wait_job_state(&center.pool, &job_id, "FAILED").await?;
+    let (attempts,): (i64,) = sqlx::query_as("SELECT attempts FROM outbound_jobs WHERE id = ?")
+        .bind(&job_id)
+        .fetch_one(&center.pool)
+        .await?;
+    assert_eq!(attempts, 1);
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_frame_closes_the_connection() -> Result<()> {
+    let center = TestCenter::start().await?;
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let frame = json!({
+        "type": "request",
+        "method": "message.send",
+        "params": {
+            "platform": PLATFORM,
+            "account": "mock-a",
+            "target": "chat-1",
+            "content": { "text": "x".repeat(600 * 1024) },
+            "idempotency_key": "too-large-frame",
+        }
+    });
+    let _ = client.send(Message::text(frame.to_string())).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let next = tokio::time::timeout(remaining, client.next())
+            .await
+            .context("timed out waiting for close")?;
+        match next {
+            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+            other => bail!("unexpected frame after oversized message: {other:?}"),
+        }
+    }
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoked_token_sends_error_then_closes() -> Result<()> {
+    let center = TestCenter::start().await?;
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    sqlx::query("UPDATE client_tokens SET revoked_at = ? WHERE token_hash = ?")
+        .bind(now_ms())
+        .bind(sha256_hex(CLIENT_TOKEN))
+        .execute(&center.pool)
+        .await?;
+
+    send_request(&mut client, "ping", json!({})).await?;
+    let rejected = recv_json(&mut client).await?;
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["error"]["code"], "auth.invalid_token");
+
+    let next = tokio::time::timeout(Duration::from_secs(5), client.next())
+        .await
+        .context("timed out waiting for close")?;
+    assert!(matches!(
+        next,
+        None | Some(Err(_)) | Some(Ok(Message::Close(_)))
+    ));
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idempotency_is_scoped_per_token() -> Result<()> {
+    let center = TestCenter::start().await?;
+    let mut first = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let mut second = connect_client(center.addr, OTHER_TOKEN).await?;
+    let params = json!({
+        "platform": PLATFORM,
+        "account": "mock-a",
+        "target": "chat-1",
+        "content": { "text": "shared key" },
+        "idempotency_key": "shared-key",
+    });
+
+    send_request(&mut first, "message.send", params.clone()).await?;
+    let first_result = recv_result(&mut first).await?;
+    send_request(&mut second, "message.send", params).await?;
+    let second_result = recv_result(&mut second).await?;
+    assert_eq!(first_result["ok"], true);
+    assert_eq!(second_result["ok"], true);
+    assert_ne!(
+        first_result["result"]["job_id"],
+        second_result["result"]["job_id"]
+    );
+    center.shutdown().await;
+    Ok(())
+}
+
 /// 最小测试客户端：连接、发送 hello，返回 socket。
 async fn connect_client(
     addr: SocketAddr,
@@ -314,7 +627,7 @@ async fn connect_client(
     let (mut socket, _) = connect_async(request).await.context("connect client")?;
     let hello = recv_json(&mut socket).await?;
     assert_eq!(hello["type"], "hello_ok");
-    assert_eq!(hello["payload"]["protocol"], "im-gateway.client.v1alpha3");
+    assert_eq!(hello["payload"]["protocol"], "im-gateway.client.v1alpha4");
     assert!(
         hello["payload"]["session_id"]
             .as_str()
@@ -375,6 +688,24 @@ async fn wait_job_state(pool: &SqlitePool, job_id: &str, expected: &str) -> Resu
         }
         if tokio::time::Instant::now() > deadline {
             bail!("job {job_id} did not reach state {expected}, last state: {state}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// 轮询直到任务行被删除。
+async fn wait_job_missing(pool: &SqlitePool, job_id: &str) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM outbound_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_one(pool)
+            .await?;
+        if count == 0 {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() > deadline {
+            bail!("job {job_id} was not collected");
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

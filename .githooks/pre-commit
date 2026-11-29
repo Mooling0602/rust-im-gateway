@@ -13,10 +13,9 @@
 # so a new hostname has to be looked at before it can be written down.
 set -eu
 
-# Cloudflare API tokens are 40 characters; account ids are 32 hex characters.
-# himalaya keeps the SMTP password in its config as `auth.raw`/`password.raw`.
-# The scanner has to catch a value pasted into a config file, not a placeholder,
-# so every pattern requires enough characters to be plausibly live.
+# Common API tokens, mail-client passwords and URL credentials. The scanner has
+# to catch a value pasted into a config file, not a placeholder, so every
+# pattern requires enough characters to be plausibly live.
 PATTERNS='(CF_API_TOKEN|CLOUDFLARE_API_TOKEN|API_TOKEN)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_-]{20,}
 (CF_ACCOUNT_ID|CLOUDFLARE_ACCOUNT_ID)[[:space:]]*[:=][[:space:]]*["'"'"']?[0-9a-f]{32}
 --api-token[[:space:]]+["'"'"']?[A-Za-z0-9_-]{30,}
@@ -44,7 +43,7 @@ s/placeholder//g
 s/test-token//g'
 
 # Every hostname this repository is allowed to mention. Matching is by suffix,
-# so `api.cloudflare.com` and `sub.example.co.uk` both pass. Anything absent is
+# so `api.github.com` and `sub.example.co.uk` both pass. Anything absent is
 # treated as private and blocks the commit.
 #
 #   project hosting, registries, binary caches, upstream docs
@@ -53,12 +52,9 @@ s/test-token//g'
 PUBLIC_DOMAINS='
 github.com
 crates.io
-cloudflare.com
-cloudflare.net
 cachix.org
 nixos.org
 nix-community.github.io
-r2.dev
 example.com
 example.org
 example.net
@@ -118,9 +114,8 @@ report=$(
 
 if [ -n "$report" ]; then
   echo '' >&2
-  echo 'Read the value from the environment instead: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID.' >&2
-  echo 'For the NixOS module keep the token in a file outside the repository and' >&2
-  echo 'point `services.cloudflare-r2-monitor.apiTokenFile` at it.' >&2
+  echo 'Read the value from the environment or a secret file outside the repository.' >&2
+  echo 'For systemd/NixOS deployments use an EnvironmentFile or a secret manager.' >&2
   echo 'Commit again once the value is gone from the staged copy.' >&2
   exit 1
 fi

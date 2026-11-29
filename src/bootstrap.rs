@@ -4,14 +4,13 @@ use std::{fs, path::Path, str::FromStr, time::Duration};
 
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use sha2::{Digest, Sha256};
 use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use uuid::Uuid;
 
-use crate::{config::Config, crypto::Crypto, state::AppState};
+use crate::{config::Config, crypto::Crypto, hash::sha256_hex, state::AppState};
 
 /// 连接数据库、跑迁移、确保默认数据存在，返回可用的共享状态。
 pub async fn init(config: Config) -> Result<AppState> {
@@ -113,17 +112,6 @@ pub fn generate_client_token() -> Result<String> {
     Ok(format!("im_gateway_{}", URL_SAFE_NO_PAD.encode(random)))
 }
 
-/// SHA-256 十六进制摘要，用于 token 与会话的落库比对。
-pub fn sha256_hex(value: &str) -> String {
-    let digest = Sha256::digest(value.as_bytes());
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 fn sqlite_file_path(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("sqlite://")?;
     let path = rest.split('?').next()?;
@@ -138,14 +126,6 @@ fn sqlite_file_path(url: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
-
-    #[test]
-    fn sha256_is_stable() {
-        assert_eq!(
-            sha256_hex("hello"),
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
-    }
 
     #[test]
     fn generated_client_token_has_prefix() {

@@ -174,7 +174,7 @@ systemctl restart rust-im-gateway
 
 首次启动的 bootstrap client token、未配置管理员密码时的一次性 WebUI 密码都写入 journal。默认只监听 `127.0.0.1:7080`；如果改监听 `0.0.0.0`，需要同时配置 `networking.firewall.allowedTCPPorts = [ 7080 ]`，并自行在前面放 TLS 反向代理。模块不创建通道凭据、TLS 证书或反向代理。
 
-默认 `settings.channels` 为空时，网关会使用应用内建的 `mock/mock-bot` 通道；生产环境应显式配置真实通道。早期开发基线不提供数据库兼容迁移；升级导致 schema 变化时，停止服务、删除 `/var/lib/rust-im-gateway/im-gateway.db` 后重启。备份时同时保留 `im-gateway.db` 和 `master.key`，master key 丢失后已入队任务无法解密。
+默认 `settings.channels` 为空时，网关会使用应用内建的 `mock/mock-bot` 通道；生产环境应显式配置真实通道。早期开发基线不提供历史数据库兼容迁移；0002 迁移只新增索引，可直接升级。遇到破坏性 schema 变化时仍需停止服务、备份后重建数据库。备份时同时保留 `im-gateway.db` 和 `master.key`，master key 丢失后已入队任务无法解密。
 
 ## 检查
 
@@ -195,8 +195,8 @@ nix flake show               # 列出 packages / devShells / apps / nixosModules
 - `nix flake metadata`；
 - `nix flake show --json`，四个平台的 packages 与 devShells、以及 `nixosModules.default` 均完成求值；
 - `nix flake check --no-build`（在包含未跟踪新文件的临时非 Git 副本中求值），NixOS 模块通过结构检查；
-- `nix develop -c cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：19 个单测 + 4 个集成测试全绿；
-- `nix build --print-build-logs`：成功构建，构建过程执行 `cargo test`（19 + 4 全绿）；
+- `nix develop -c cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：本次变更后 35 个单测 + 19 个集成测试全绿；
+- `nix build --print-build-logs`：本次变更后尚未在开发机复跑完整构建；`nix flake check --no-build` 求值通过；
 - `nix run .#default -- client-token --help`：打包产物包含 token 管理 CLI；
 - `nix run .#default -- check`、`nix run .#default -- server` 的启动路径仍可用；
 - 完整 `nix flake check`：`checks.default` 实际构建成功；

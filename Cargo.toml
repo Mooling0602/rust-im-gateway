@@ -38,3 +38,4 @@ uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
 tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
