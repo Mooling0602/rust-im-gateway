@@ -13,6 +13,7 @@
 - 新增 `gateway.terminal_retention_secs`，默认 300 秒。任务进入 `SENT`/`FAILED`/`EXPIRED` 后从终态时间开始保留该窗口，由 dispatcher 定期删除整行；保留窗口与 `job_ttl_secs` 解耦，TTL 只限制任务在 `QUEUED`/`DISPATCHED` 的等待时间。
 - 进入终态时清空 `payload_nonce` 与 `payload_ciphertext`，不再保留消息密文；`target` 作为调度和短期 WebUI 展示所需的路由元数据保留到整行删除。
 - 同一 client token 的幂等键命中 `QUEUED`/`DISPATCHED`/`SENT` 时返回已有任务；命中 `FAILED`/`EXPIRED` 时复用同一 `job_id` 原地重开为 `QUEUED`，以本次请求的 payload、路由和 TTL 覆盖旧值，`attempts` 归零。任务行被 GC 删除后，同一个 key 才会创建新任务。
+- 每次领取写入不复用的 `dispatch_token`；worker 回执、入队失败恢复、超时重试和失败更新都按该 token 守卫，旧领取不能覆盖重开后的任务。worker 调用上游前和过期扫描的最终更新都会复核领取身份与 `expires_at`。
 - 协议升级为 v1alpha4，明确终态保留窗口、幂等重开、`request.too_many_inflight`、WebSocket 心跳/帧上限和 `session.resync`。
 
 ## 后果

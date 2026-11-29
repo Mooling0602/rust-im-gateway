@@ -158,11 +158,36 @@ async fn run_worker(
     while let Some(ChannelCommand::Send {
         job_id,
         client_token_id,
-        attempt,
+        dispatch_token,
         target,
         payload,
     }) = rx.recv().await
     {
+        // 命令可能在串行队列里等到超过 TTL；发送前必须确认本次领取仍有效。
+        let claim: Option<(i64,)> = match sqlx::query_as(
+            "SELECT expires_at FROM outbound_jobs \
+             WHERE id = ? AND state = 'DISPATCHED' AND dispatch_token = ?",
+        )
+        .bind(&job_id)
+        .bind(&dispatch_token)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                tracing::error!(job_id = %job_id, error = %err, "check claimed job failed");
+                continue;
+            }
+        };
+        let Some((expires_at,)) = claim else {
+            tracing::debug!(job_id = %job_id, "stale channel command ignored");
+            continue;
+        };
+        if expires_at <= now_ms() {
+            expire_claim(&state, &job_id, &client_token_id, &dispatch_token).await;
+            continue;
+        }
+
         let result = adapter.send(&target, &payload).await;
         if let Some(handle) = state.channels.write().await.get_mut(&key) {
             handle.last_seen_at = now_ms();
@@ -185,8 +210,8 @@ async fn run_worker(
 
         let updated = sqlx::query(
             "UPDATE outbound_jobs SET state = ?, last_error = ?, updated_at = ?, \
-             payload_nonce = ?, payload_ciphertext = ? \
-             WHERE id = ? AND state = 'DISPATCHED' AND attempts = ?",
+             payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+             WHERE id = ? AND state = 'DISPATCHED' AND dispatch_token = ?",
         )
         .bind(&job_state)
         .bind(&error)
@@ -194,7 +219,7 @@ async fn run_worker(
         .bind(Vec::<u8>::new())
         .bind(Vec::<u8>::new())
         .bind(&job_id)
-        .bind(attempt)
+        .bind(&dispatch_token)
         .execute(&state.pool)
         .await;
 
@@ -215,14 +240,116 @@ async fn run_worker(
     }
 }
 
+/// worker 取出命令时任务已过 TTL：原地过期并广播，绝不调用上游。
+async fn expire_claim(state: &AppState, job_id: &str, client_token_id: &str, dispatch_token: &str) {
+    let now = now_ms();
+    let result = sqlx::query(
+        "UPDATE outbound_jobs SET state = 'EXPIRED', updated_at = ?, last_error = ?, \
+         payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+         WHERE id = ? AND state = 'DISPATCHED' AND dispatch_token = ? AND expires_at <= ?",
+    )
+    .bind(now)
+    .bind("expired before send")
+    .bind(Vec::<u8>::new())
+    .bind(Vec::<u8>::new())
+    .bind(job_id)
+    .bind(dispatch_token)
+    .bind(now)
+    .execute(&state.pool)
+    .await;
+    match result {
+        Ok(result) if result.rows_affected() == 1 => {
+            let _ = state.events.send(GatewayEvent::JobUpdated {
+                client_token_id: client_token_id.to_owned(),
+                job_id: job_id.to_owned(),
+                state: "EXPIRED".to_owned(),
+                error: Some("expired before send".to_owned()),
+            });
+        }
+        Ok(_) => tracing::debug!(job_id = %job_id, "expired claim already moved on"),
+        Err(err) => tracing::error!(job_id = %job_id, error = %err, "expire claimed job failed"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use sqlx::sqlite::SqlitePoolOptions;
+    use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+    use tokio::sync::Notify;
 
     use crate::{config::Config, crypto::Crypto};
+
+    async fn seed_claimed_job(pool: &SqlitePool, job_id: &str, dispatch_token: &str) {
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO outbound_jobs \
+             (id, client_token_id, platform, account, idempotency_key, target, \
+              payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+              created_at, updated_at, expires_at, dispatch_token) \
+             VALUES (?, 'token-1', 'mock', 'test', ?, 'chat', x'', x'', 'DISPATCHED', 1, 0, 0, 0, ?, ?)",
+        )
+        .bind(job_id)
+        .bind(job_id)
+        .bind(now + 60_000)
+        .bind(dispatch_token)
+        .execute(pool)
+        .await
+        .expect("seed claimed job");
+    }
+
+    async fn test_state() -> AppState {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("connect");
+        sqlx::migrate!().run(&pool).await.expect("migrate");
+        let mut config = Config::default();
+        config.channels.clear();
+        AppState::new(config, pool, Crypto::from_key([7u8; 32]))
+    }
+
+    struct ControlledAdapter {
+        calls: AtomicUsize,
+        first_started: Notify,
+        release_first: Notify,
+    }
+
+    #[async_trait]
+    impl ChannelAdapter for ControlledAdapter {
+        async fn send(&self, _target: &str, _payload: &[u8]) -> Result<SendOutcome> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                self.first_started.notify_one();
+                self.release_first.notified().await;
+                return Ok(SendOutcome {
+                    ok: false,
+                    detail: Some("old failure".to_owned()),
+                });
+            }
+            Ok(SendOutcome {
+                ok: true,
+                detail: None,
+            })
+        }
+    }
+
+    struct NoopAdapter {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChannelAdapter for NoopAdapter {
+        async fn send(&self, _target: &str, _payload: &[u8]) -> Result<SendOutcome> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SendOutcome {
+                ok: true,
+                detail: None,
+            })
+        }
+    }
 
     #[test]
     fn unknown_adapter_is_rejected() {
@@ -281,6 +408,7 @@ mod tests {
         let adapter = Arc::new(PanicOnceAdapter {
             calls: AtomicUsize::new(0),
         });
+        seed_claimed_job(&state.pool, "job-1", "token-1").await;
         spawn_supervisor(state.clone(), adapter.clone(), key.clone(), rx);
 
         let first_tx = state
@@ -294,7 +422,7 @@ mod tests {
             .send(ChannelCommand::Send {
                 job_id: "job-1".to_owned(),
                 client_token_id: "token-1".to_owned(),
-                attempt: 1,
+                dispatch_token: "token-1".to_owned(),
                 target: "chat".to_owned(),
                 payload: b"{}".to_vec(),
             })
@@ -311,11 +439,12 @@ mod tests {
             .get(&key)
             .and_then(|handle| handle.tx.clone())
             .expect("restarted sender");
+        seed_claimed_job(&state.pool, "job-2", "token-2").await;
         second_tx
             .send(ChannelCommand::Send {
                 job_id: "job-2".to_owned(),
                 client_token_id: "token-1".to_owned(),
-                attempt: 1,
+                dispatch_token: "token-2".to_owned(),
                 target: "chat".to_owned(),
                 payload: b"{}".to_vec(),
             })
@@ -328,6 +457,132 @@ mod tests {
                 "restarted worker did not receive the second command"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stale_receipt_does_not_overwrite_a_new_claim() {
+        let state = test_state().await;
+        let key = RouteKey::new("mock", "test");
+        seed_claimed_job(&state.pool, "job-1", "old-token").await;
+        let (tx, rx) = mpsc::channel(8);
+        let adapter = Arc::new(ControlledAdapter {
+            calls: AtomicUsize::new(0),
+            first_started: Notify::new(),
+            release_first: Notify::new(),
+        });
+        let worker = tokio::spawn(run_worker(state.clone(), adapter.clone(), key, rx));
+
+        tx.send(ChannelCommand::Send {
+            job_id: "job-1".to_owned(),
+            client_token_id: "token-1".to_owned(),
+            dispatch_token: "old-token".to_owned(),
+            target: "chat".to_owned(),
+            payload: b"old".to_vec(),
+        })
+        .await
+        .expect("send old command");
+        tokio::time::timeout(Duration::from_secs(2), adapter.first_started.notified())
+            .await
+            .expect("old send did not start");
+
+        // 模拟任务被重开并由 dispatcher 重新领取：token 变了，attempts 仍是 1。
+        sqlx::query(
+            "UPDATE outbound_jobs SET dispatch_token = 'new-token', state = 'DISPATCHED', \
+             attempts = 1, payload_nonce = x'', payload_ciphertext = x'', expires_at = ? \
+             WHERE id = 'job-1'",
+        )
+        .bind(now_ms() + 60_000)
+        .execute(&state.pool)
+        .await
+        .expect("reopen job");
+        tx.send(ChannelCommand::Send {
+            job_id: "job-1".to_owned(),
+            client_token_id: "token-1".to_owned(),
+            dispatch_token: "new-token".to_owned(),
+            target: "chat".to_owned(),
+            payload: b"new".to_vec(),
+        })
+        .await
+        .expect("send new command");
+
+        adapter.release_first.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while adapter.calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("new claim was not sent");
+        wait_for_job_state(&state.pool, "job-1", "SENT").await;
+
+        let (nonce_len, ciphertext_len, dispatch_token): (i64, i64, String) = sqlx::query_as(
+            "SELECT length(payload_nonce), length(payload_ciphertext), dispatch_token \
+             FROM outbound_jobs WHERE id = 'job-1'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .expect("read job");
+        assert_eq!((nonce_len, ciphertext_len), (0, 0));
+        assert_eq!(dispatch_token, "");
+        worker.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn expired_claim_is_not_sent() {
+        let state = test_state().await;
+        let key = RouteKey::new("mock", "test");
+        seed_claimed_job(&state.pool, "job-1", "token-1").await;
+        sqlx::query("UPDATE outbound_jobs SET expires_at = ? WHERE id = 'job-1'")
+            .bind(now_ms() - 1)
+            .execute(&state.pool)
+            .await
+            .expect("expire job");
+        let (tx, rx) = mpsc::channel(8);
+        let adapter = Arc::new(NoopAdapter {
+            calls: AtomicUsize::new(0),
+        });
+        let worker = tokio::spawn(run_worker(state.clone(), adapter.clone(), key, rx));
+
+        tx.send(ChannelCommand::Send {
+            job_id: "job-1".to_owned(),
+            client_token_id: "token-1".to_owned(),
+            dispatch_token: "token-1".to_owned(),
+            target: "chat".to_owned(),
+            payload: b"expired".to_vec(),
+        })
+        .await
+        .expect("send command");
+        wait_for_job_state(&state.pool, "job-1", "EXPIRED").await;
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
+        let (nonce_len, ciphertext_len): (i64, i64) = sqlx::query_as(
+            "SELECT length(payload_nonce), length(payload_ciphertext) \
+             FROM outbound_jobs WHERE id = 'job-1'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .expect("read job");
+        assert_eq!((nonce_len, ciphertext_len), (0, 0));
+        worker.abort();
+    }
+
+    async fn wait_for_job_state(pool: &SqlitePool, job_id: &str, expected: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let (state,): (String,) =
+                sqlx::query_as("SELECT state FROM outbound_jobs WHERE id = ?")
+                    .bind(job_id)
+                    .fetch_one(pool)
+                    .await
+                    .expect("read job state");
+            if state == expected {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() <= deadline,
+                "job did not reach {expected}, last state: {state}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 

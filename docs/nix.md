@@ -195,7 +195,8 @@ nix flake show               # 列出 packages / devShells / apps / nixosModules
 - `nix flake metadata`；
 - `nix flake show --json`，四个平台的 packages 与 devShells、以及 `nixosModules.default` 均完成求值；
 - `nix flake check --no-build`（在包含未跟踪新文件的临时非 Git 副本中求值），NixOS 模块通过结构检查；
-- `nix develop -c cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：本次变更后 35 个单测 + 19 个集成测试全绿；
+- `nix develop -c cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`：该次变更后 35 个单测 + 19 个集成测试全绿；
+- 复审修复后在本机复跑上述三项 cargo 检查：40 个单测 + 20 个集成测试全绿；Nix 构建未重新执行；
 - `nix build --print-build-logs`：本次变更后尚未在开发机复跑完整构建；`nix flake check --no-build` 求值通过；
 - `nix run .#default -- client-token --help`：打包产物包含 token 管理 CLI；
 - `nix run .#default -- check`、`nix run .#default -- server` 的启动路径仍可用；

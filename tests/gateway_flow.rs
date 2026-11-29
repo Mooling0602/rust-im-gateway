@@ -311,8 +311,44 @@ async fn dispatcher_retries_and_expires_jobs() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn failed_job_is_reopened_with_the_same_job_id() -> Result<()> {
+async fn unavailable_routes_do_not_starve_the_batch() -> Result<()> {
     let center = TestCenter::start().await?;
+    let crypto = Crypto::from_key([7u8; 32]);
+    let now = now_ms();
+    for _ in 0..32 {
+        seed_job(
+            &center,
+            &crypto,
+            "disabled",
+            "QUEUED",
+            0,
+            now,
+            now + 3_600_000,
+        )
+        .await?;
+    }
+    let healthy = seed_job(
+        &center,
+        &crypto,
+        "mock-a",
+        "QUEUED",
+        0,
+        now,
+        now + 3_600_000,
+    )
+    .await?;
+
+    wait_job_state(&center.pool, &healthy, "SENT").await?;
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_job_is_reopened_with_the_same_job_id() -> Result<()> {
+    let center = TestCenter::start_with(|config| {
+        config.gateway.dispatch_tick_ms = 1_000;
+    })
+    .await?;
     let crypto = Crypto::from_key([7u8; 32]);
     let now = now_ms();
     let job_id = seed_job(
@@ -335,10 +371,24 @@ async fn failed_job_is_reopened_with_the_same_job_id() -> Result<()> {
         "idempotency_key": job_id,
     });
     send_request(&mut client, "message.send", params).await?;
-    let accepted = recv_result(&mut client).await?;
+    let mut accepted = None;
+    let mut queued_event = false;
+    while accepted.is_none() || !queued_event {
+        let frame = recv_json(&mut client).await?;
+        if frame["type"] == "result" {
+            accepted = Some(frame);
+        } else if frame["event"] == "job.updated"
+            && frame["payload"]["job_id"] == job_id
+            && frame["payload"]["state"] == "QUEUED"
+        {
+            queued_event = true;
+        }
+    }
+    let accepted = accepted.context("missing message.send result")?;
     assert_eq!(accepted["ok"], true, "message.send rejected: {accepted}");
     assert_eq!(accepted["result"]["job_id"], job_id);
     assert_eq!(accepted["result"]["state"], "QUEUED");
+    assert!(queued_event, "reopened job must broadcast QUEUED");
 
     wait_job_state(&center.pool, &job_id, "SENT").await?;
     let (attempts, nonce_len, ciphertext_len): (i64, i64, i64) = sqlx::query_as(
@@ -556,7 +606,10 @@ async fn oversized_frame_closes_the_connection() -> Result<()> {
             .context("timed out waiting for close")?;
         match next {
             Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
-            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+            Some(Ok(Message::Close(Some(frame)))) => {
+                assert_eq!(u16::from(frame.code), 1009);
+                break;
+            }
             other => bail!("unexpected frame after oversized message: {other:?}"),
         }
     }

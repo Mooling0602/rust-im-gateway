@@ -191,7 +191,7 @@ impl Config {
         let mut config = if path.exists() {
             let raw = fs::read_to_string(path)
                 .with_context(|| format!("read config {}", path.display()))?;
-            toml::from_str(&raw).with_context(|| format!("parse config {}", path.display()))?
+            toml::from_str(&raw).map_err(|err| config_parse_error(path, &raw, err))?
         } else {
             eprintln!(
                 "warning: config file {} not found, using defaults and environment overrides",
@@ -307,6 +307,23 @@ impl Config {
         }
         redacted
     }
+}
+
+/// 只保留 TOML 错误的行列位置，避免错误消息回显含凭据的源行。
+fn config_parse_error(path: &Path, raw: &str, err: toml::de::Error) -> anyhow::Error {
+    let location = err
+        .span()
+        .map(|span| {
+            let before = raw.get(..span.start).unwrap_or_default();
+            let line = before.bytes().filter(|byte| *byte == b'\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .map_or(1, |line| line.chars().count() + 1);
+            format!(" at line {line} column {column}")
+        })
+        .unwrap_or_default();
+    anyhow::anyhow!("parse config {}: invalid TOML{}", path.display(), location)
 }
 
 fn redact_option(value: &Option<String>) -> Option<String> {
@@ -486,5 +503,18 @@ mod tests {
             assert!(!debug.contains(secret), "debug leaked {secret}");
         }
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn parse_errors_do_not_echo_config_values() {
+        let path = std::env::temp_dir().join(format!("im-gateway-config-{}", uuid::Uuid::now_v7()));
+        fs::write(&path, "gateway = { master_key = \"super-secret-value\"\n")
+            .expect("write config");
+
+        let err = Config::load(&path).expect_err("invalid config must fail");
+        let rendered = format!("{err:#}");
+        assert!(!rendered.contains("super-secret-value"));
+        assert!(rendered.contains("line 1"));
+        fs::remove_file(path).expect("remove config");
     }
 }

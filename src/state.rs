@@ -71,7 +71,8 @@ pub enum ChannelCommand {
     Send {
         job_id: String,
         client_token_id: String,
-        attempt: i64,
+        /// 本次领取的唯一标识；回执必须带上它，旧领取不能覆盖新领取。
+        dispatch_token: String,
         target: String,
         payload: Vec<u8>,
     },
@@ -101,6 +102,11 @@ impl Health {
     pub fn mark_dispatcher_tick(&self, now_ms: i64) {
         self.dispatcher_last_tick_ms
             .store(now_ms, Ordering::Relaxed);
+    }
+
+    /// 标记 dispatcher 当前不健康；`/readyz` 会立即返回未就绪。
+    pub fn mark_dispatcher_failure(&self) {
+        self.dispatcher_last_tick_ms.store(0, Ordering::Relaxed);
     }
 }
 

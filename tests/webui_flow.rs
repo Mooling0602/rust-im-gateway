@@ -237,7 +237,7 @@ async fn readyz_reports_database_and_dispatcher_health() -> Result<()> {
         .await?;
     assert_eq!(ready.status(), StatusCode::OK);
 
-    state.health.mark_dispatcher_tick(0);
+    state.health.mark_dispatcher_failure();
     let stale = app
         .clone()
         .oneshot(Request::get("/readyz").body(Body::empty())?)

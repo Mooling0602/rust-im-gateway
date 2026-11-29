@@ -2,7 +2,10 @@
 //!
 //! 帧格式遵循 `docs/protocol/client-ws-v1alpha4.md`。
 
-use std::time::{Duration, Instant};
+use std::{
+    error::Error as _,
+    time::{Duration, Instant},
+};
 
 use axum::{
     body::Bytes,
@@ -129,7 +132,21 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
     loop {
         tokio::select! {
             incoming = stream.next() => {
-                let Some(Ok(message)) = incoming else { break };
+                let message = match incoming {
+                    Some(Ok(message)) => message,
+                    Some(Err(err)) => {
+                        if is_capacity_error(&err) {
+                            let close = Message::Close(Some(CloseFrame {
+                                code: 1009,
+                                reason: "message too large".into(),
+                            }));
+                            let _ =
+                                tokio::time::timeout(super::SEND_TIMEOUT, sink.send(close)).await;
+                        }
+                        break;
+                    }
+                    None => break,
+                };
                 last_inbound = Instant::now();
                 match message {
                     Message::Text(text) => {
@@ -186,6 +203,14 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
             }
         }
     }
+}
+
+/// 识别 tungstenite 的容量错误，按协议回送 1009 关闭码。
+fn is_capacity_error(error: &axum::Error) -> bool {
+    error
+        .source()
+        .and_then(|source| source.downcast_ref::<tungstenite::Error>())
+        .is_some_and(|error| matches!(error, tungstenite::Error::Capacity(_)))
 }
 
 /// 构造断档重同步事件；原因和跳过数量必须让客户端能判断是否需要重建状态。
@@ -390,7 +415,7 @@ async fn message_send(
         let updated = sqlx::query(
             "UPDATE outbound_jobs \
              SET platform = ?, account = ?, target = ?, payload_nonce = ?, payload_ciphertext = ?, \
-                 state = 'QUEUED', attempts = 0, next_attempt_at = ?, last_error = NULL, \
+                 state = 'QUEUED', attempts = 0, dispatch_token = '', next_attempt_at = ?, last_error = NULL, \
                  created_at = ?, updated_at = ?, expires_at = ? \
              WHERE id = ? AND client_token_id = ? AND idempotency_key = ? \
                AND state IN ('FAILED', 'EXPIRED')",
@@ -413,6 +438,13 @@ async fn message_send(
         if updated.rows_affected() == 1 {
             tx.commit().await.map_err(ProtocolError::internal)?;
             tracing::info!(job_id = %existing_id, "message.send reopened terminal job");
+            super::dispatch::broadcast(
+                state,
+                &session.client_token_id,
+                &existing_id,
+                "QUEUED",
+                None,
+            );
             return Ok(job_accepted(existing_id, "QUEUED", now));
         }
 

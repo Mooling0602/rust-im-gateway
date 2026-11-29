@@ -4,6 +4,7 @@ use std::{panic::AssertUnwindSafe, time::Duration};
 
 use futures_util::FutureExt;
 use tokio::{sync::mpsc::error::TrySendError, task::JoinHandle};
+use uuid::Uuid;
 
 use crate::{
     state::{AppState, ChannelCommand, ChannelState, GatewayEvent, RouteKey},
@@ -16,6 +17,8 @@ const DISPATCH_TIMEOUT_MS: i64 = 30_000;
 const MAX_ATTEMPTS: i64 = 3;
 /// 每轮最多领取的任务数，避免单轮占用过久。
 const BATCH_SIZE: i64 = 32;
+/// 路由暂不可用时推迟多久，避免老任务反复占满调度批次。
+const ROUTE_RETRY_DELAY_MS: i64 = 5_000;
 
 /// 启动 dispatcher 后台循环；`server` 启动时调用一次即可。
 pub fn spawn(state: AppState) -> JoinHandle<()> {
@@ -27,10 +30,7 @@ pub fn spawn(state: AppState) -> JoinHandle<()> {
             match outcome {
                 Ok(()) => tracing::error!("gateway dispatcher exited"),
                 Err(_) => {
-                    state
-                        .health
-                        .dispatcher_last_tick_ms
-                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    state.health.mark_dispatcher_failure();
                     tracing::error!("gateway dispatcher panicked; restarting");
                 }
             }
@@ -44,13 +44,15 @@ async fn dispatcher_loop(state: AppState) {
     let tick_ms = state.config.gateway.dispatch_tick_ms.max(10);
     let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    state.health.mark_dispatcher_tick(now_ms());
     tracing::info!(tick_ms, "gateway dispatcher started");
     loop {
         interval.tick().await;
-        state.health.mark_dispatcher_tick(now_ms());
-        if let Err(err) = tick(&state).await {
-            tracing::error!(error = %err, "gateway dispatcher tick failed");
+        match tick(&state).await {
+            Ok(()) => state.health.mark_dispatcher_tick(now_ms()),
+            Err(err) => {
+                state.health.mark_dispatcher_failure();
+                tracing::error!(error = %err, "gateway dispatcher tick failed");
+            }
         }
     }
 }
@@ -113,23 +115,29 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
 
     let key = RouteKey::new(&platform, &account);
     let Some(handle) = state.channels.read().await.get(&key).cloned() else {
-        // 配置已变化或通道尚未注册：保持 QUEUED，由 TTL 收尾。
+        defer_unavailable(state, &id).await?;
         return Ok(());
     };
     if handle.state != ChannelState::Online {
+        defer_unavailable(state, &id).await?;
         return Ok(());
     }
     let Some(tx) = handle.tx else {
+        defer_unavailable(state, &id).await?;
         return Ok(());
     };
 
     let now = now_ms();
+    let dispatch_token = Uuid::now_v7().to_string();
     let claimed = sqlx::query(
-        "UPDATE outbound_jobs SET state = 'DISPATCHED', attempts = attempts + 1, updated_at = ? \
-         WHERE id = ? AND state = 'QUEUED'",
+        "UPDATE outbound_jobs SET state = 'DISPATCHED', attempts = attempts + 1, \
+         dispatch_token = ?, updated_at = ? \
+         WHERE id = ? AND state = 'QUEUED' AND attempts = ?",
     )
+    .bind(&dispatch_token)
     .bind(now)
     .bind(&id)
+    .bind(attempts)
     .execute(&state.pool)
     .await?;
     if claimed.rows_affected() != 1 {
@@ -150,6 +158,7 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
                 &id,
                 &client_token_id,
                 attempt,
+                &dispatch_token,
                 "payload decrypt failed",
             )
             .await?;
@@ -163,13 +172,21 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
     match tx.try_send(ChannelCommand::Send {
         job_id: id.clone(),
         client_token_id: client_token_id.clone(),
-        attempt,
+        dispatch_token: dispatch_token.clone(),
         target,
         payload,
     }) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
-            restore_queued(state, &id, &client_token_id, attempt, "channel queue full").await?;
+            restore_queued(
+                state,
+                &id,
+                &client_token_id,
+                attempt,
+                &dispatch_token,
+                "channel queue full",
+            )
+            .await?;
         }
         Err(TrySendError::Closed(_)) => {
             restore_queued(
@@ -177,11 +194,26 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
                 &id,
                 &client_token_id,
                 attempt,
+                &dispatch_token,
                 "channel worker closed",
             )
             .await?;
         }
     }
+    Ok(())
+}
+
+/// 路由暂不可用时推迟任务，避免队首的不可用路由长期占满调度批次。
+async fn defer_unavailable(state: &AppState, job_id: &str) -> anyhow::Result<()> {
+    let next_attempt_at = now_ms().saturating_add(ROUTE_RETRY_DELAY_MS);
+    sqlx::query(
+        "UPDATE outbound_jobs SET next_attempt_at = ? \
+         WHERE id = ? AND state = 'QUEUED'",
+    )
+    .bind(next_attempt_at)
+    .bind(job_id)
+    .execute(&state.pool)
+    .await?;
     Ok(())
 }
 
@@ -191,19 +223,21 @@ async fn restore_queued(
     job_id: &str,
     client_token_id: &str,
     attempt: i64,
+    dispatch_token: &str,
     reason: &str,
 ) -> anyhow::Result<()> {
     let now = now_ms();
     let result = sqlx::query(
-        "UPDATE outbound_jobs SET state = 'QUEUED', attempts = attempts - 1, \
+        "UPDATE outbound_jobs SET state = 'QUEUED', attempts = attempts - 1, dispatch_token = '', \
          next_attempt_at = ?, updated_at = ?, last_error = ? \
-         WHERE id = ? AND state = 'DISPATCHED' AND attempts = ?",
+         WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
     )
     .bind(now)
     .bind(now)
     .bind(reason)
     .bind(job_id)
     .bind(attempt)
+    .bind(dispatch_token)
     .execute(&state.pool)
     .await?;
     if result.rows_affected() == 1 {
@@ -221,12 +255,13 @@ async fn fail_job(
     job_id: &str,
     client_token_id: &str,
     attempt: i64,
+    dispatch_token: &str,
     error: &str,
 ) -> anyhow::Result<()> {
     let result = sqlx::query(
         "UPDATE outbound_jobs SET state = 'FAILED', last_error = ?, updated_at = ?, \
-         payload_nonce = ?, payload_ciphertext = ? \
-         WHERE id = ? AND state = 'DISPATCHED' AND attempts = ?",
+         payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+         WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
     )
     .bind(error)
     .bind(now_ms())
@@ -234,6 +269,7 @@ async fn fail_job(
     .bind(Vec::<u8>::new())
     .bind(job_id)
     .bind(attempt)
+    .bind(dispatch_token)
     .execute(&state.pool)
     .await?;
     if result.rows_affected() == 1 {
@@ -249,25 +285,27 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
     let now = now_ms();
 
     // 1. 下发超时：未到最大尝试次数则回到 QUEUED，否则 FAILED。
-    let timed_out: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT id, client_token_id, attempts FROM outbound_jobs \
+    let timed_out: Vec<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT id, client_token_id, attempts, dispatch_token FROM outbound_jobs \
          WHERE state = 'DISPATCHED' AND updated_at <= ?",
     )
     .bind(now - DISPATCH_TIMEOUT_MS)
     .fetch_all(&state.pool)
     .await?;
-    for (job_id, client_token_id, attempts) in timed_out {
+    for (job_id, client_token_id, attempts, dispatch_token) in timed_out {
         if attempts < MAX_ATTEMPTS {
             let result = sqlx::query(
                 "UPDATE outbound_jobs \
-                 SET state = 'QUEUED', next_attempt_at = ?, updated_at = ?, last_error = ? \
-                 WHERE id = ? AND state = 'DISPATCHED' AND attempts = ?",
+                 SET state = 'QUEUED', next_attempt_at = ?, updated_at = ?, last_error = ?, \
+                 dispatch_token = '' \
+                 WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
             )
             .bind(now)
             .bind(now)
             .bind("dispatch timeout, retry scheduled")
             .bind(&job_id)
             .bind(attempts)
+            .bind(&dispatch_token)
             .execute(&state.pool)
             .await?;
             if result.rows_affected() == 1 {
@@ -284,8 +322,8 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
             let error = format!("dispatch timeout after {attempts} attempts");
             let result = sqlx::query(
                 "UPDATE outbound_jobs SET state = 'FAILED', updated_at = ?, last_error = ?, \
-                 payload_nonce = ?, payload_ciphertext = ? \
-                 WHERE id = ? AND state = 'DISPATCHED' AND attempts = ?",
+                 payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+                 WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
             )
             .bind(now)
             .bind(&error)
@@ -293,6 +331,7 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
             .bind(Vec::<u8>::new())
             .bind(&job_id)
             .bind(attempts)
+            .bind(&dispatch_token)
             .execute(&state.pool)
             .await?;
             if result.rows_affected() == 1 {
@@ -313,14 +352,15 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
     for (job_id, client_token_id) in expired {
         let result = sqlx::query(
             "UPDATE outbound_jobs SET state = 'EXPIRED', updated_at = ?, last_error = ?, \
-             payload_nonce = ?, payload_ciphertext = ? \
-             WHERE id = ? AND state IN ('QUEUED', 'DISPATCHED')",
+             payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+             WHERE id = ? AND state IN ('QUEUED', 'DISPATCHED') AND expires_at <= ?",
         )
         .bind(now)
         .bind("expired before delivery")
         .bind(Vec::<u8>::new())
         .bind(Vec::<u8>::new())
         .bind(&job_id)
+        .bind(now)
         .execute(&state.pool)
         .await?;
         if result.rows_affected() == 1 {
@@ -361,7 +401,7 @@ async fn gc_terminal(state: &AppState) -> anyhow::Result<()> {
 }
 
 /// 广播任务状态变化，供客户端 WS 与 WebUI 订阅。
-fn broadcast(
+pub(crate) fn broadcast(
     state: &AppState,
     client_token_id: &str,
     job_id: &str,
