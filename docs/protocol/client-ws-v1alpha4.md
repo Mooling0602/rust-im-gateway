@@ -40,7 +40,7 @@ Authorization: Bearer <client_token>
 
 ## 2. 帧格式
 
-单帧和单条消息的原始字节上限都是 512 KiB；`content.text` 解码后仍不得超过 64 KiB。超过帧上限时网关以 WebSocket `1009` 关闭连接，超过文本上限时返回 `request.too_large`。二进制帧不使用。
+单帧和单条消息的原始字节上限都是 512 KiB；`content.text` 解码后仍不得超过 64 KiB。网关读取硬上限为 2 MiB：512 KiB 到 2 MiB 的超限帧会完整读入后以 WebSocket `1009` 关闭；超过 2 MiB 时网关会尽力发送 `1009`，但底层可能直接以连接重置结束，客户端应以连接关闭为准。超过文本上限时返回 `request.too_large`。二进制帧不使用。
 
 请求：
 

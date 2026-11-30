@@ -33,7 +33,7 @@ const PROTOCOL: &str = "im-gateway.client.v1alpha4";
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// 单帧/单消息上限；为 64 KiB 正文的 JSON 转义留出空间。
 const MAX_FRAME_BYTES: usize = 512 * 1024;
-/// 读取层上限；先完整读入超限帧再回 1009，避免未读 payload 让内核用 RST 覆盖关闭帧。
+/// 读取硬上限；512 KiB–2 MiB 的帧会完整读入后回 1009，超过后只能尽力回 1009。
 const MAX_FRAME_READ_BYTES: usize = 2 * 1024 * 1024;
 /// target 最大字符数，与协议一致。
 const MAX_TARGET_CHARS: usize = 512;
@@ -138,6 +138,10 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                     Some(Ok(message)) => message,
                     Some(Err(err)) => {
                         if is_capacity_error(&err) {
+                            tracing::warn!(
+                                limit = MAX_FRAME_READ_BYTES,
+                                "inbound frame exceeds read cap; sending 1009 is best effort"
+                            );
                             send_close(&mut sink, 1009, "message too large").await;
                         }
                         break;
@@ -147,6 +151,7 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                 last_inbound = Instant::now();
                 match message {
                     Message::Text(text) => {
+                        // 帧已完整读入，此时 1009 可以可靠送达。
                         if text.len() > MAX_FRAME_BYTES {
                             send_close(&mut sink, 1009, "message too large").await;
                             break;
@@ -161,6 +166,7 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                         }
                     }
                     Message::Binary(bytes) => {
+                        // 帧已完整读入，此时 1009 可以可靠送达。
                         if bytes.len() > MAX_FRAME_BYTES {
                             send_close(&mut sink, 1009, "message too large").await;
                             break;

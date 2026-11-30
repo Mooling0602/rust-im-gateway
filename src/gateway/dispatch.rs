@@ -77,10 +77,10 @@ async fn tick(state: &AppState) -> anyhow::Result<()> {
     ensure_batch_progress(selected, failed)
 }
 
-/// 按路由公平领取到期任务。
+/// 按路由轮次领取到期任务，并保留全局批次上限。
 ///
-/// 只领取当前在线路由，避免不可用通道占满批次；每条路由最多领取
-/// `BATCH_SIZE / 路由数` 条，并按路由轮次排序，慢路由不会挡住其他路由。
+/// 只领取当前在线路由；先按 `route_rank` 让每条路由取一条，有积压的路由
+/// 再使用剩余名额。排序保证慢路由不会挡住其他路由，`LIMIT` 保证全局不超额。
 async fn due_jobs(state: &AppState, now: i64) -> anyhow::Result<Vec<DueJob>> {
     let online: Vec<(String, String)> = {
         let channels = state.channels.read().await;
@@ -93,10 +93,6 @@ async fn due_jobs(state: &AppState, now: i64) -> anyhow::Result<Vec<DueJob>> {
     if online.is_empty() {
         return Ok(Vec::new());
     }
-
-    let route_count = online.len() as i64;
-    let per_route = (BATCH_SIZE / route_count).max(1);
-    let limit = BATCH_SIZE.max(route_count);
 
     let mut query = QueryBuilder::<Sqlite>::new(
         "WITH due AS (SELECT id, client_token_id, platform, account, target, \
@@ -123,11 +119,9 @@ async fn due_jobs(state: &AppState, now: i64) -> anyhow::Result<Vec<DueJob>> {
     query.push(
         ")) SELECT id, client_token_id, platform, account, target, \
                 payload_nonce, payload_ciphertext, attempts \
-         FROM due WHERE route_rank <= ",
+         FROM due ORDER BY route_rank, next_attempt_at, created_at, id LIMIT ",
     );
-    query.push_bind(per_route);
-    query.push(" ORDER BY route_rank, next_attempt_at, created_at, id LIMIT ");
-    query.push_bind(limit);
+    query.push_bind(BATCH_SIZE);
 
     Ok(query
         .build_query_as::<DueJob>()
@@ -491,6 +485,7 @@ mod tests {
         crypto::Crypto,
         state::{ChannelHandle, ChannelState, RouteKey},
     };
+    use anyhow::Result;
     use sqlx::sqlite::SqlitePoolOptions;
     use tokio::sync::mpsc;
 
@@ -575,5 +570,106 @@ mod tests {
 
         assert!(tick(&state).await.is_err());
         state.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn backlogged_route_can_use_spare_batch_capacity() -> Result<()> {
+        let (state, token_id, _receivers) = state_with_online_routes(32).await?;
+        let now = now_ms();
+        for _ in 0..BATCH_SIZE {
+            insert_due_job(&state, &token_id, "route-0", now).await?;
+        }
+
+        let jobs = due_jobs(&state, now).await?;
+        assert_eq!(jobs.len(), usize::try_from(BATCH_SIZE).expect("batch size"));
+        state.pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn many_routes_cannot_exceed_the_global_batch_limit() -> Result<()> {
+        let (state, token_id, _receivers) = state_with_online_routes(64).await?;
+        let now = now_ms();
+        for index in 0..64 {
+            insert_due_job(&state, &token_id, &format!("route-{index}"), now).await?;
+        }
+
+        let jobs = due_jobs(&state, now).await?;
+        assert_eq!(jobs.len(), usize::try_from(BATCH_SIZE).expect("batch size"));
+        state.pool.close().await;
+        Ok(())
+    }
+
+    async fn state_with_online_routes(
+        route_count: usize,
+    ) -> Result<(AppState, String, Vec<mpsc::Receiver<ChannelCommand>>)> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!().run(&pool).await?;
+
+        let state = AppState::new(Config::default(), pool, Crypto::from_key([7u8; 32]));
+        let mut receivers = Vec::with_capacity(route_count);
+        let mut channels = state.channels.write().await;
+        for index in 0..route_count {
+            let key = RouteKey::new("mock", format!("route-{index}"));
+            let (tx, rx) = mpsc::channel(8);
+            channels.insert(
+                key.clone(),
+                ChannelHandle {
+                    platform: key.platform.clone(),
+                    account: key.account.clone(),
+                    display_name: "test".to_owned(),
+                    state: ChannelState::Online,
+                    tx: Some(tx),
+                    connected_at: now_ms(),
+                    last_seen_at: now_ms(),
+                },
+            );
+            receivers.push(rx);
+        }
+        drop(channels);
+
+        let token_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO client_tokens (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&token_id)
+        .bind("test")
+        .bind("test-hash")
+        .bind(now_ms())
+        .execute(&state.pool)
+        .await?;
+        Ok((state, token_id, receivers))
+    }
+
+    async fn insert_due_job(
+        state: &AppState,
+        token_id: &str,
+        account: &str,
+        now: i64,
+    ) -> Result<()> {
+        let job_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO outbound_jobs \
+             (id, client_token_id, platform, account, idempotency_key, target, \
+              payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+              created_at, updated_at, expires_at) \
+             VALUES (?, ?, 'mock', ?, ?, 'chat-1', ?, ?, 'QUEUED', 0, ?, ?, ?, ?)",
+        )
+        .bind(&job_id)
+        .bind(token_id)
+        .bind(account)
+        .bind(&job_id)
+        .bind(Vec::<u8>::new())
+        .bind(Vec::<u8>::new())
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now + 3_600_000)
+        .execute(&state.pool)
+        .await?;
+        Ok(())
     }
 }

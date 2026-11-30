@@ -714,6 +714,43 @@ async fn oversized_frame_closes_the_connection() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_frame_beyond_read_cap_closes_the_connection() -> Result<()> {
+    let center = TestCenter::start().await?;
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let frame = json!({
+        "type": "request",
+        "method": "message.send",
+        "params": {
+            "platform": PLATFORM,
+            "account": "mock-a",
+            "target": "chat-1",
+            "content": { "text": "x".repeat(3 * 1024 * 1024) },
+            "idempotency_key": "beyond-read-cap",
+        }
+    });
+    let _ = client.send(Message::text(frame.to_string())).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let next = tokio::time::timeout(remaining, client.next())
+            .await
+            .context("timed out waiting for close")?;
+        match next {
+            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+            Some(Ok(Message::Close(Some(frame)))) => {
+                assert_eq!(u16::from(frame.code), 1009);
+                break;
+            }
+            // 超过读取硬上限时只保证尽力发送 1009，传输层直接关闭也可接受。
+            Some(Err(_)) | None => break,
+            other => bail!("unexpected frame after oversized message: {other:?}"),
+        }
+    }
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoked_token_sends_error_then_closes() -> Result<()> {
     let center = TestCenter::start().await?;
     let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
