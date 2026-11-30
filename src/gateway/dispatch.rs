@@ -3,6 +3,7 @@
 use std::{panic::AssertUnwindSafe, time::Duration};
 
 use futures_util::FutureExt;
+use sqlx::{QueryBuilder, Sqlite};
 use tokio::{sync::mpsc::error::TrySendError, task::JoinHandle};
 use uuid::Uuid;
 
@@ -17,8 +18,8 @@ const DISPATCH_TIMEOUT_MS: i64 = 30_000;
 const MAX_ATTEMPTS: i64 = 3;
 /// 每轮最多领取的任务数，避免单轮占用过久。
 const BATCH_SIZE: i64 = 32;
-/// 路由暂不可用时推迟多久，避免老任务反复占满调度批次。
-const ROUTE_RETRY_DELAY_MS: i64 = 5_000;
+/// 路由暂不可用或队列已满时的基础退避；必须长于调度周期，避免同一批任务反复占满下一轮。
+const RETRY_DELAY_MS: i64 = 5_000;
 
 /// 启动 dispatcher 后台循环；`server` 启动时调用一次即可。
 pub fn spawn(state: AppState) -> JoinHandle<()> {
@@ -63,25 +64,89 @@ async fn tick(state: &AppState) -> anyhow::Result<()> {
     gc_terminal(state).await?;
 
     let now = now_ms();
-    let jobs: Vec<DueJob> = sqlx::query_as(
-        "SELECT id, client_token_id, platform, account, target, \
-                payload_nonce, payload_ciphertext, attempts \
-         FROM outbound_jobs \
-         WHERE state = 'QUEUED' AND next_attempt_at <= ? AND expires_at > ? \
-         ORDER BY created_at LIMIT ?",
-    )
-    .bind(now)
-    .bind(now)
-    .bind(BATCH_SIZE)
-    .fetch_all(&state.pool)
-    .await?;
+    let jobs = due_jobs(state, now).await?;
 
+    let selected = jobs.len();
+    let mut failed = 0;
     for job in jobs {
         if let Err(err) = dispatch_job(state, job).await {
+            failed += 1;
             tracing::error!(error = %err, "dispatch job failed");
         }
     }
+    ensure_batch_progress(selected, failed)
+}
+
+/// 按路由公平领取到期任务。
+///
+/// 只领取当前在线路由，避免不可用通道占满批次；每条路由最多领取
+/// `BATCH_SIZE / 路由数` 条，并按路由轮次排序，慢路由不会挡住其他路由。
+async fn due_jobs(state: &AppState, now: i64) -> anyhow::Result<Vec<DueJob>> {
+    let online: Vec<(String, String)> = {
+        let channels = state.channels.read().await;
+        channels
+            .values()
+            .filter(|handle| handle.state == ChannelState::Online && handle.tx.is_some())
+            .map(|handle| (handle.platform.clone(), handle.account.clone()))
+            .collect()
+    };
+    if online.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let route_count = online.len() as i64;
+    let per_route = (BATCH_SIZE / route_count).max(1);
+    let limit = BATCH_SIZE.max(route_count);
+
+    let mut query = QueryBuilder::<Sqlite>::new(
+        "WITH due AS (SELECT id, client_token_id, platform, account, target, \
+                payload_nonce, payload_ciphertext, attempts, next_attempt_at, created_at, \
+                ROW_NUMBER() OVER (PARTITION BY platform, account \
+                    ORDER BY next_attempt_at, created_at, id) AS route_rank \
+         FROM outbound_jobs \
+         WHERE state = 'QUEUED' AND next_attempt_at <= ",
+    );
+    query.push_bind(now);
+    query.push(" AND expires_at > ").push_bind(now);
+    query.push(" AND (platform, account) IN (");
+    for (index, (platform, account)) in online.iter().enumerate() {
+        if index > 0 {
+            query.push(", ");
+        }
+        query
+            .push("(")
+            .push_bind(platform)
+            .push(", ")
+            .push_bind(account)
+            .push(")");
+    }
+    query.push(
+        ")) SELECT id, client_token_id, platform, account, target, \
+                payload_nonce, payload_ciphertext, attempts \
+         FROM due WHERE route_rank <= ",
+    );
+    query.push_bind(per_route);
+    query.push(" ORDER BY route_rank, next_attempt_at, created_at, id LIMIT ");
+    query.push_bind(limit);
+
+    Ok(query
+        .build_query_as::<DueJob>()
+        .fetch_all(&state.pool)
+        .await?)
+}
+
+/// 全批任务都失败才让 dispatcher 不健康；单条坏任务仍需与其他任务隔离。
+fn ensure_batch_progress(selected: usize, failed: usize) -> anyhow::Result<()> {
+    if selected > 0 && failed == selected {
+        anyhow::bail!("all {selected} due jobs failed to dispatch");
+    }
     Ok(())
+}
+
+/// 退避至少跨过两个调度周期，慢周期下也不会在下一轮立即重选同一批任务。
+fn retry_delay_ms(tick_ms: u64) -> i64 {
+    let tick_ms = i64::try_from(tick_ms).unwrap_or(i64::MAX);
+    RETRY_DELAY_MS.max(tick_ms.saturating_mul(2))
 }
 
 /// 到期待下发的任务。
@@ -205,7 +270,8 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
 
 /// 路由暂不可用时推迟任务，避免队首的不可用路由长期占满调度批次。
 async fn defer_unavailable(state: &AppState, job_id: &str) -> anyhow::Result<()> {
-    let next_attempt_at = now_ms().saturating_add(ROUTE_RETRY_DELAY_MS);
+    let next_attempt_at =
+        now_ms().saturating_add(retry_delay_ms(state.config.gateway.dispatch_tick_ms));
     sqlx::query(
         "UPDATE outbound_jobs SET next_attempt_at = ? \
          WHERE id = ? AND state = 'QUEUED'",
@@ -227,12 +293,13 @@ async fn restore_queued(
     reason: &str,
 ) -> anyhow::Result<()> {
     let now = now_ms();
+    let next_attempt_at = now.saturating_add(retry_delay_ms(state.config.gateway.dispatch_tick_ms));
     let result = sqlx::query(
         "UPDATE outbound_jobs SET state = 'QUEUED', attempts = attempts - 1, dispatch_token = '', \
          next_attempt_at = ?, updated_at = ?, last_error = ? \
          WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
     )
-    .bind(now)
+    .bind(next_attempt_at)
     .bind(now)
     .bind(reason)
     .bind(job_id)
@@ -414,4 +481,99 @@ pub(crate) fn broadcast(
         state: job_state.to_owned(),
         error: error.map(str::to_owned),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::Config,
+        crypto::Crypto,
+        state::{ChannelHandle, ChannelState, RouteKey},
+    };
+    use sqlx::sqlite::SqlitePoolOptions;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn retry_delay_is_longer_than_a_slow_tick() {
+        assert_eq!(retry_delay_ms(25), RETRY_DELAY_MS);
+        assert!(retry_delay_ms(6_000) > 6_000);
+    }
+
+    #[test]
+    fn only_a_fully_failed_batch_trips_readiness() {
+        assert!(ensure_batch_progress(0, 0).is_ok());
+        assert!(ensure_batch_progress(3, 2).is_ok());
+        assert!(ensure_batch_progress(1, 0).is_ok());
+        assert!(ensure_batch_progress(3, 3).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_tick_where_every_dispatch_fails_returns_an_error() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("connect");
+        sqlx::migrate!().run(&pool).await.expect("migrate");
+
+        let state = AppState::new(Config::default(), pool, Crypto::from_key([7u8; 32]));
+        let key = RouteKey::new("mock", "mock-a");
+        let (tx, _rx) = mpsc::channel(8);
+        state.channels.write().await.insert(
+            key.clone(),
+            ChannelHandle {
+                platform: key.platform.clone(),
+                account: key.account.clone(),
+                display_name: "test".to_owned(),
+                state: ChannelState::Online,
+                tx: Some(tx),
+                connected_at: now_ms(),
+                last_seen_at: now_ms(),
+            },
+        );
+
+        let now = now_ms();
+        let token_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO client_tokens (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&token_id)
+        .bind("test")
+        .bind("test-hash")
+        .bind(now)
+        .execute(&state.pool)
+        .await
+        .expect("insert token");
+        let job_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO outbound_jobs \
+             (id, client_token_id, platform, account, idempotency_key, target, \
+              payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+              created_at, updated_at, expires_at) \
+             VALUES (?, ?, 'mock', 'mock-a', ?, 'chat-1', ?, ?, 'QUEUED', 0, ?, ?, ?, ?)",
+        )
+        .bind(&job_id)
+        .bind(&token_id)
+        .bind(&job_id)
+        .bind(Vec::<u8>::new())
+        .bind(Vec::<u8>::new())
+        .bind(now)
+        .bind(now)
+        .bind(now)
+        .bind(now + 3_600_000)
+        .execute(&state.pool)
+        .await
+        .expect("insert job");
+        sqlx::query(
+            "CREATE TRIGGER fail_dispatch_claim BEFORE UPDATE ON outbound_jobs \
+             WHEN OLD.state = 'QUEUED' BEGIN SELECT RAISE(ABORT, 'forced dispatch failure'); END",
+        )
+        .execute(&state.pool)
+        .await
+        .expect("create trigger");
+
+        assert!(tick(&state).await.is_err());
+        state.pool.close().await;
+    }
 }

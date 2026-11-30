@@ -344,6 +344,102 @@ async fn unavailable_routes_do_not_starve_the_batch() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_tick_does_not_starve_an_online_route() -> Result<()> {
+    let center = TestCenter::start_with(|config| {
+        config.gateway.dispatch_tick_ms = 6_000;
+    })
+    .await?;
+    let crypto = Crypto::from_key([7u8; 32]);
+    let now = now_ms();
+    for _ in 0..32 {
+        seed_job(
+            &center,
+            &crypto,
+            "disabled",
+            "QUEUED",
+            0,
+            now,
+            now + 3_600_000,
+        )
+        .await?;
+    }
+    let healthy = seed_job(
+        &center,
+        &crypto,
+        "mock-a",
+        "QUEUED",
+        0,
+        now,
+        now + 3_600_000,
+    )
+    .await?;
+
+    wait_job_state(&center.pool, &healthy, "SENT").await?;
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_channel_queue_backs_off_and_does_not_starve_other_routes() -> Result<()> {
+    let center = TestCenter::start_with(|config| {
+        config.channels[0]
+            .options
+            .insert("delay_ms".to_owned(), toml::Value::Integer(30_000));
+    })
+    .await?;
+    let crypto = Crypto::from_key([7u8; 32]);
+    let now = now_ms();
+    for _ in 0..300 {
+        seed_job(
+            &center,
+            &crypto,
+            "mock-a",
+            "QUEUED",
+            0,
+            now,
+            now + 3_600_000,
+        )
+        .await?;
+    }
+    let healthy = seed_job(
+        &center,
+        &crypto,
+        "mock-b",
+        "QUEUED",
+        0,
+        now,
+        now + 3_600_000,
+    )
+    .await?;
+
+    wait_job_state(&center.pool, &healthy, "SENT").await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let (next_attempt_at,): (i64,) = loop {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT next_attempt_at FROM outbound_jobs \
+             WHERE state = 'QUEUED' AND last_error = 'channel queue full' LIMIT 1",
+        )
+        .fetch_optional(&center.pool)
+        .await?;
+        if let Some(row) = row {
+            break row;
+        }
+        if tokio::time::Instant::now() > deadline {
+            bail!("no job observed with a full channel queue");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        next_attempt_at >= now_ms() + 1_000,
+        "full queue retry should be delayed, got {next_attempt_at}"
+    );
+
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_job_is_reopened_with_the_same_job_id() -> Result<()> {
     let center = TestCenter::start_with(|config| {
         config.gateway.dispatch_tick_ms = 1_000;

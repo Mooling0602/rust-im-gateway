@@ -33,6 +33,8 @@ const PROTOCOL: &str = "im-gateway.client.v1alpha4";
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// 单帧/单消息上限；为 64 KiB 正文的 JSON 转义留出空间。
 const MAX_FRAME_BYTES: usize = 512 * 1024;
+/// 读取层上限；先完整读入超限帧再回 1009，避免未读 payload 让内核用 RST 覆盖关闭帧。
+const MAX_FRAME_READ_BYTES: usize = 2 * 1024 * 1024;
 /// target 最大字符数，与协议一致。
 const MAX_TARGET_CHARS: usize = 512;
 /// 连续没有入站帧多久后关闭连接。
@@ -83,8 +85,8 @@ pub async fn connect(
     match lookup_token(&state, &token_hash).await {
         Ok(Some(session)) => ws
             .protocols([PROTOCOL])
-            .max_message_size(MAX_FRAME_BYTES)
-            .max_frame_size(MAX_FRAME_BYTES)
+            .max_message_size(MAX_FRAME_READ_BYTES)
+            .max_frame_size(MAX_FRAME_READ_BYTES)
             .on_upgrade(move |socket| async move { serve(socket, state, session).await }),
         Ok(None) => (StatusCode::UNAUTHORIZED, "invalid or revoked client token").into_response(),
         Err(err) => {
@@ -136,12 +138,7 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                     Some(Ok(message)) => message,
                     Some(Err(err)) => {
                         if is_capacity_error(&err) {
-                            let close = Message::Close(Some(CloseFrame {
-                                code: 1009,
-                                reason: "message too large".into(),
-                            }));
-                            let _ =
-                                tokio::time::timeout(super::SEND_TIMEOUT, sink.send(close)).await;
+                            send_close(&mut sink, 1009, "message too large").await;
                         }
                         break;
                     }
@@ -150,6 +147,10 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                 last_inbound = Instant::now();
                 match message {
                     Message::Text(text) => {
+                        if text.len() > MAX_FRAME_BYTES {
+                            send_close(&mut sink, 1009, "message too large").await;
+                            break;
+                        }
                         let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
                             let error = ProtocolError::invalid("frame must be valid JSON");
                             if send_protocol_error(&mut sink, None, error).await.is_err() { break; }
@@ -159,7 +160,11 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                             break;
                         }
                     }
-                    Message::Binary(_) => {
+                    Message::Binary(bytes) => {
+                        if bytes.len() > MAX_FRAME_BYTES {
+                            send_close(&mut sink, 1009, "message too large").await;
+                            break;
+                        }
                         let error = ProtocolError::invalid(format!(
                             "binary frames are not used in {PROTOCOL}"
                         ));
@@ -189,11 +194,7 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
             }
             _ = heartbeat.tick() => {
                 if heartbeat_expired(last_inbound, Instant::now()) {
-                    let close = Message::Close(Some(CloseFrame {
-                        code: 1001,
-                        reason: "heartbeat timeout".into(),
-                    }));
-                    let _ = tokio::time::timeout(super::SEND_TIMEOUT, sink.send(close)).await;
+                    send_close(&mut sink, 1001, "heartbeat timeout").await;
                     break;
                 }
                 let ping = Message::Ping(Bytes::new());
@@ -211,6 +212,19 @@ fn is_capacity_error(error: &axum::Error) -> bool {
         .source()
         .and_then(|source| source.downcast_ref::<tungstenite::Error>())
         .is_some_and(|error| matches!(error, tungstenite::Error::Capacity(_)))
+}
+
+/// 尽力发送关闭帧；失败只记录，底层连接已不可用时不能继续恢复。
+async fn send_close(sink: &mut SplitSink<WebSocket, Message>, code: u16, reason: &'static str) {
+    let close = Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }));
+    match tokio::time::timeout(super::SEND_TIMEOUT, sink.send(close)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(error = %err, code, "failed to send websocket close frame"),
+        Err(_) => tracing::warn!(code, "timed out sending websocket close frame"),
+    }
 }
 
 /// 构造断档重同步事件；原因和跳过数量必须让客户端能判断是否需要重建状态。
