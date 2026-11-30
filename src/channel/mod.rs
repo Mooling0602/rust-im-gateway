@@ -173,21 +173,16 @@ async fn run_worker(
     key: RouteKey,
     mut rx: mpsc::Receiver<ChannelCommand>,
 ) {
-    loop {
-        let ChannelCommand::Send {
-            job_id,
-            client_token_id,
-            dispatch_token,
-            target,
-            payload,
-        } = tokio::select! {
-            command = rx.recv() => match command {
-                Some(command) => command,
-                None => break,
-            },
-            // 关闭后不再取新命令；正在进行的发送会在本轮循环里自然完成。
-            _ = wait_for_shutdown(state.shutdown_receiver()) => break,
-        };
+    // 停机时发送端被丢弃：这里把队列完整排空，直到 recv 返回 None 才退出，
+    // 不因关闭广播提前放弃，保证预算内的排队任务全部完成发送。
+    while let Some(ChannelCommand::Send {
+        job_id,
+        client_token_id,
+        dispatch_token,
+        target,
+        payload,
+    }) = rx.recv().await
+    {
         // 命令可能在串行队列里等到超过 TTL；发送前必须确认本次领取仍有效。
         let claim: Option<(i64,)> = match sqlx::query_as(
             "SELECT expires_at FROM outbound_jobs \
@@ -211,6 +206,30 @@ async fn run_worker(
         if expires_at <= now_ms() {
             expire_claim(&state, &job_id, &client_token_id, &dispatch_token).await;
             continue;
+        }
+
+        // 发送前落“已交给上游”标记：进程在此之后死亡时结果未知，启动恢复按
+        // FAILED 处理；标记前还在队列里的命令则确定未发送，可直接回队重试。
+        // 标记失败时不发送，宁可回队重试也不冒重复投递风险。
+        let started = sqlx::query(
+            "UPDATE outbound_jobs SET send_started_at = ? \
+             WHERE id = ? AND state = 'DISPATCHED' AND dispatch_token = ?",
+        )
+        .bind(now_ms())
+        .bind(&job_id)
+        .bind(&dispatch_token)
+        .execute(&state.pool)
+        .await;
+        match started {
+            Ok(result) if result.rows_affected() == 1 => {}
+            Ok(_) => {
+                tracing::debug!(job_id = %job_id, "claim moved on before send; command dropped");
+                continue;
+            }
+            Err(err) => {
+                tracing::error!(job_id = %job_id, error = %err, "mark send start failed; skip send");
+                continue;
+            }
         }
 
         let result = adapter.send(&target, &payload).await;
@@ -269,6 +288,10 @@ async fn run_worker(
 ///
 /// 等待有上界；超时后放弃，未回执的任务在下一次启动时被标记 FAILED，
 /// 由客户端用幂等键重发，避免一次卡死的上游把停机拖过 systemd 限时。
+/// 进程停机：停发新命令、排空队列，并等待各通道完成在途发送。
+///
+/// worker 会把队列处理到空再退出；本函数只提供预算上界。超时后放弃等待，
+/// 已交给上游的任务在下次启动按结果未知标 FAILED，未发送的直接回队重试。
 pub async fn shutdown_all(state: &AppState, supervisors: Vec<JoinHandle<()>>, drain: Duration) {
     state.begin_shutdown();
     {
@@ -657,6 +680,7 @@ mod tests {
         })
         .await
         .expect("send command");
+        drop(tx);
         tokio::time::timeout(Duration::from_secs(2), adapter.first_started.notified())
             .await
             .expect("send did not start");
@@ -673,6 +697,77 @@ mod tests {
             .expect("drain task panicked");
         wait_for_job_state(&state.pool, "job-1", "FAILED").await;
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct SlowAdapter {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ChannelAdapter for SlowAdapter {
+        async fn send(&self, _target: &str, _payload: &[u8]) -> Result<SendOutcome> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(SendOutcome {
+                ok: true,
+                detail: None,
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_drains_queued_commands_before_exit() {
+        let state = test_state().await;
+        let key = RouteKey::new("mock", "test");
+        let (tx, rx) = mpsc::channel(8);
+        let adapter = Arc::new(SlowAdapter {
+            calls: AtomicUsize::new(0),
+        });
+        let supervisor = spawn_supervisor(state.clone(), adapter.clone(), key.clone(), rx);
+        state.channels.write().await.insert(
+            key.clone(),
+            ChannelHandle {
+                platform: key.platform.clone(),
+                account: key.account.clone(),
+                display_name: "test".to_owned(),
+                state: ChannelState::Online,
+                tx: Some(tx.clone()),
+                connected_at: now_ms(),
+                last_seen_at: now_ms(),
+            },
+        );
+        for index in 1..=3 {
+            seed_claimed_job(
+                &state.pool,
+                &format!("job-{index}"),
+                &format!("token-{index}"),
+            )
+            .await;
+            tx.send(ChannelCommand::Send {
+                job_id: format!("job-{index}"),
+                client_token_id: "token-1".to_owned(),
+                dispatch_token: format!("token-{index}"),
+                target: "chat".to_owned(),
+                payload: b"queued".to_vec(),
+            })
+            .await
+            .expect("send command");
+        }
+        drop(tx);
+
+        // 队列里的命令确定未发送，停机排空必须在退出前全部完成。
+        let drain_state = state.clone();
+        let drain = tokio::spawn(async move {
+            shutdown_all(&drain_state, vec![supervisor], Duration::from_secs(3)).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain timed out")
+            .expect("drain task panicked");
+        for index in 1..=3 {
+            wait_for_job_state(&state.pool, &format!("job-{index}"), "SENT").await;
+        }
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 3);
     }
 
     async fn wait_for_job_state(pool: &SqlitePool, job_id: &str, expected: &str) {

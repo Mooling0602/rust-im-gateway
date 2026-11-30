@@ -5,10 +5,11 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -18,7 +19,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use rust_im_gateway::{bootstrap, client_token, config::Config, gateway, lock, server};
+use rust_im_gateway::{bootstrap, config::Config, gateway, lock, server};
 
 fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("im-gateway-lifecycle-{}", Uuid::now_v7()));
@@ -35,7 +36,7 @@ fn file_config(dir: &Path) -> Config {
 }
 
 #[tokio::test]
-async fn interrupted_dispatch_is_failed_at_startup() -> Result<()> {
+async fn interrupted_deliveries_recover_by_send_state() -> Result<()> {
     let dir = temp_dir();
     let config = file_config(&dir);
     let pool = bootstrap::open_database(&config).await?;
@@ -46,19 +47,22 @@ async fn interrupted_dispatch_is_failed_at_startup() -> Result<()> {
         .bind(1)
         .execute(&pool)
         .await?;
+    // job-1 已交给上游，结果未知；job-2 还在队列里，确定未发送。
     sqlx::query(
         "INSERT INTO outbound_jobs \
          (id, client_token_id, platform, account, idempotency_key, target, \
           payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
-          created_at, updated_at, expires_at, dispatch_token) \
+          created_at, updated_at, expires_at, dispatch_token, send_started_at) \
          VALUES ('job-1', 't-1', 'mock', 'a', 'key-1', 'chat', x'00', x'00', \
-                 'DISPATCHED', 1, 0, 1, 1, 2, 'stale')",
+                 'DISPATCHED', 1, 0, 1, 1, 2, 'stale', 1), \
+                ('job-2', 't-1', 'mock', 'a', 'key-2', 'chat', x'00', x'00', \
+                 'DISPATCHED', 2, 0, 1, 1, 2, 'fresh', 0)",
     )
     .execute(&pool)
     .await?;
 
-    let changed = gateway::dispatch::fail_interrupted_jobs(&pool).await?;
-    assert_eq!(changed, 1);
+    let (failed, requeued) = gateway::dispatch::recover_interrupted_jobs(&pool).await?;
+    assert_eq!((failed, requeued), (1, 1));
     let (state, last_error, nonce_len, cipher_len, dispatch_token): (
         String,
         String,
@@ -79,9 +83,22 @@ async fn interrupted_dispatch_is_failed_at_startup() -> Result<()> {
     assert_eq!((nonce_len, cipher_len), (0, 0));
     assert_eq!(dispatch_token, "");
 
-    // 再次运行必须幂等：FAILED 不是遗留的在途状态。
-    let again = gateway::dispatch::fail_interrupted_jobs(&pool).await?;
-    assert_eq!(again, 0);
+    // 未发送的任务直接回队：payload 保留、撤销本次 attempts 计数。
+    let (state, attempts, dispatch_token, send_started): (String, i64, String, i64) =
+        sqlx::query_as(
+            "SELECT state, attempts, dispatch_token, send_started_at \
+             FROM outbound_jobs WHERE id = 'job-2'",
+        )
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(state, "QUEUED");
+    assert_eq!(attempts, 1);
+    assert_eq!(dispatch_token, "");
+    assert_eq!(send_started, 0);
+
+    // 再次运行必须幂等：QUEUED/FAILED 都不是遗留的在途状态。
+    let again = gateway::dispatch::recover_interrupted_jobs(&pool).await?;
+    assert_eq!(again, (0, 0));
     pool.close().await;
     fs::remove_dir_all(&dir)?;
     Ok(())
@@ -109,10 +126,36 @@ async fn second_instance_on_the_same_database_fails_to_start() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn created_client_token_authenticates_on_the_service() -> Result<()> {
     let dir = temp_dir();
-    let state = bootstrap::init(file_config(&dir)).await?;
-    // 与文档一致：client-token create 生成原始 token，之后立即用于 WS 鉴权。
-    let created = client_token::create_token(&state.pool, "rewards-monitor").await?;
+    let config = file_config(&dir);
+    let state = bootstrap::init(config.clone()).await?;
+    // 与文档一致：用真正的 CLI 子进程创建 token，覆盖配置加载与库存在性检查。
+    let config_path = dir.join("im-gateway.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[server]\nhttp_addr = \"127.0.0.1:9\"\n\n[database]\nurl = \"sqlite://{}/lifecycle.db?mode=rwc\"\n\n[gateway]\nmaster_key = \"{}\"\n\n[[channels]]\nplatform = \"mock\"\naccount = \"mock-a\"\ndisplay_name = \"Mock A\"\nadapter = \"mock\"\nenabled = true\n",
+            dir.display(),
+            config.gateway.master_key.as_deref().unwrap_or_default()
+        ),
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_im-gateway"))
+        .arg("--config")
+        .arg(&config_path)
+        .args(["client-token", "create", "--name", "rewards-monitor"])
+        .output()
+        .context("run client-token create")?;
+    ensure!(
+        output.status.success(),
+        "client-token create failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let token = String::from_utf8(output.stdout)?.trim().to_owned();
+    assert!(
+        token.starts_with("im_gateway_"),
+        "unexpected token: {token}"
+    );
 
+    // 拿这个 token 连接实际服务，完成从 CLI 到 WS 鉴权的回归。
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server_state = state.clone();
@@ -121,7 +164,7 @@ async fn created_client_token_authenticates_on_the_service() -> Result<()> {
     });
 
     let request = ClientRequestBuilder::new(format!("ws://{addr}/v1/connect").parse::<Uri>()?)
-        .with_header("Authorization", format!("Bearer {}", created.token));
+        .with_header("Authorization", format!("Bearer {token}"));
     let (mut socket, _) = connect_async(request)
         .await
         .context("connect with created token")?;

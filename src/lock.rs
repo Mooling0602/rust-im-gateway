@@ -18,7 +18,11 @@ pub fn acquire_for_database(url: &str) -> Result<Option<InstanceLock>> {
     let Some(path) = crate::bootstrap::sqlite_file_path(url) else {
         return Ok(None);
     };
-    let lock_path = PathBuf::from(format!("{path}.lock"));
+    // 锁文件按解析后的真实路径命名，URL 写法不同也能落到同一把锁。
+    let path_display = path.display().to_string();
+    let mut lock_name = path.into_os_string();
+    lock_name.push(".lock");
+    let lock_path = PathBuf::from(lock_name);
     if let Some(parent) = lock_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -38,7 +42,7 @@ pub fn acquire_for_database(url: &str) -> Result<Option<InstanceLock>> {
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            bail!("another im-gateway instance is already using this database: {path}");
+            bail!("another im-gateway instance is already using this database: {path_display}");
         }
         Err(std::fs::TryLockError::Error(err)) => {
             return Err(anyhow::anyhow!("lock {}: {err}", lock_path.display()));

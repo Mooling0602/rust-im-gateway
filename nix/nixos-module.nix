@@ -173,10 +173,12 @@ in {
       group = cfg.group;
     };
 
-    # 安装二进制与管理入口；包装器固定模块配置，避免管理命令用错数据库。
+    # 安装二进制与管理入口；包装器固定模块配置与 dataDir 工作目录，
+    # 相对数据库路径和服务解析到同一处，避免管理命令用错库。
     environment.systemPackages = [
       cfg.package
       (pkgs.writeShellScriptBin "im-gateway-cli" ''
+        cd ${dataDir}
         exec ${cfg.package}/bin/im-gateway --config /etc/rust-im-gateway.toml "$@"
       '')
     ];

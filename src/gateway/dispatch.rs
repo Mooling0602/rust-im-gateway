@@ -216,8 +216,8 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
     let dispatch_token = Uuid::now_v7().to_string();
     let claimed = sqlx::query(
         "UPDATE outbound_jobs SET state = 'DISPATCHED', attempts = attempts + 1, \
-         dispatch_token = ?, updated_at = ? \
-         WHERE id = ? AND state = 'QUEUED' AND attempts = ?",
+         dispatch_token = ?, updated_at = ?, send_started_at = 0 \
+        WHERE id = ? AND state = 'QUEUED' AND attempts = ?",
     )
     .bind(&dispatch_token)
     .bind(now)
@@ -316,8 +316,8 @@ async fn restore_queued(
     let next_attempt_at = now.saturating_add(retry_delay_ms(state.config.gateway.dispatch_tick_ms));
     let result = sqlx::query(
         "UPDATE outbound_jobs SET state = 'QUEUED', attempts = attempts - 1, dispatch_token = '', \
-         next_attempt_at = ?, updated_at = ?, last_error = ? \
-         WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
+         next_attempt_at = ?, updated_at = ?, last_error = ?, send_started_at = 0 \
+        WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
     )
     .bind(next_attempt_at)
     .bind(now)
@@ -384,8 +384,8 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
             let result = sqlx::query(
                 "UPDATE outbound_jobs \
                  SET state = 'QUEUED', next_attempt_at = ?, updated_at = ?, last_error = ?, \
-                 dispatch_token = '' \
-                 WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
+                 dispatch_token = '', send_started_at = 0 \
+                WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
             )
             .bind(now)
             .bind(now)
@@ -503,24 +503,40 @@ pub(crate) fn broadcast(
     });
 }
 
-/// 启动时把上一进程遗留的在途任务标记为 FAILED。
+/// 启动时恢复上一进程遗留的在途任务，返回（FAILED 数，回队数）。
 ///
-/// 发送结果未知（可能已到达上游），不能安全地自动重试；标记 FAILED 后由
-/// 客户端用相同幂等键重发，服务端会复用原 job_id 原地重开。
-pub async fn fail_interrupted_jobs(pool: &sqlx::SqlitePool) -> anyhow::Result<u64> {
-    let result = sqlx::query(
+/// 已交给上游（`send_started_at > 0`）的任务结果未知，不能安全地自动重试：
+/// 标记 FAILED 并提示客户端用相同幂等键重发，服务端复用原 job_id 原地重开。
+/// 仍停留在通道队列里、确定未发送的任务直接回 QUEUED 自动重试。
+pub async fn recover_interrupted_jobs(pool: &sqlx::SqlitePool) -> anyhow::Result<(u64, u64)> {
+    let now = now_ms();
+    let failed = sqlx::query(
         "UPDATE outbound_jobs SET state = 'FAILED', \
-         last_error = 'gateway restarted before delivery completed; \
+         last_error = 'gateway restarted while the delivery was in flight; \
          resend with the same idempotency key to retry', \
-         updated_at = ?, payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
-         WHERE state = 'DISPATCHED'",
+         updated_at = ?, payload_nonce = ?, payload_ciphertext = ?, \
+         dispatch_token = '', send_started_at = 0 \
+         WHERE state = 'DISPATCHED' AND send_started_at > 0",
     )
-    .bind(now_ms())
+    .bind(now)
     .bind(Vec::<u8>::new())
     .bind(Vec::<u8>::new())
     .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
+    .await?
+    .rows_affected();
+    let requeued = sqlx::query(
+        "UPDATE outbound_jobs SET state = 'QUEUED', attempts = attempts - 1, \
+         next_attempt_at = ?, updated_at = ?, \
+         last_error = 'gateway restarted before send; requeued', \
+         dispatch_token = '', send_started_at = 0 \
+         WHERE state = 'DISPATCHED' AND send_started_at = 0",
+    )
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok((failed, requeued))
 }
 
 #[cfg(test)]

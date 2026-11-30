@@ -47,9 +47,9 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 
     shutdown_signal().await;
     // 收尾顺序：先停 dispatcher 领取，再通知 WS 会话与通道 worker，最后有界排空。
-    state.begin_shutdown();
     dispatcher.abort();
     let _ = dispatcher.await;
+    state.begin_shutdown();
     match tokio::time::timeout(WS_CLOSE_WAIT, serve).await {
         Ok(Ok(result)) => result.context("http server")?,
         Ok(Err(join_error)) => return Err(anyhow::anyhow!("http server task: {join_error}")),

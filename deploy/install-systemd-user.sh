@@ -75,21 +75,31 @@ systemctl --user daemon-reload
 systemctl --user enable im-gateway
 systemctl --user restart im-gateway
 
+# 就绪判定绑定本次启动的实例：unit 必须 active 且主进程 PID 保持稳定，
+# 排除旧实例占着端口、新 unit 反复崩溃重启仍探测到 200 的情况。
 if command -v curl >/dev/null 2>&1; then
-    echo "waiting up to ${READY_TIMEOUT}s for http://$HTTP_ADDR/readyz ..."
-    ready=0
-    for _ in $(seq 1 $((READY_TIMEOUT * 2))); do
-        if curl -fsS --max-time 2 "http://$HTTP_ADDR/readyz" >/dev/null 2>&1; then
+    READY_URL="http://$HTTP_ADDR/readyz"
+else
+    READY_URL=""
+    echo "warning: curl not found; readiness falls back to unit state only" >&2
+fi
+deadline=$((SECONDS + READY_TIMEOUT))
+prev_pid=""
+ready=0
+while (( SECONDS < deadline )); do
+    state="$(systemctl --user is-active im-gateway 2>/dev/null || true)"
+    pid="$(systemctl --user show -p MainPID --value im-gateway)"
+    if [[ "$state" == "active" && -n "$pid" && "$pid" != "0" && "$pid" == "$prev_pid" ]]; then
+        if [[ -z "$READY_URL" ]] || curl -fsS --max-time 2 "$READY_URL" >/dev/null 2>&1; then
             ready=1
             break
         fi
-        sleep 0.5
-    done
-    if [[ "$ready" != 1 ]]; then
-        fail "gateway did not become ready within ${READY_TIMEOUT}s; check: journalctl --user -u im-gateway -n 50"
     fi
-else
-    echo "warning: curl not found; install it or verify readiness manually: curl http://$HTTP_ADDR/readyz" >&2
+    prev_pid="$pid"
+    sleep 0.5
+done
+if [[ "$ready" != 1 ]]; then
+    fail "gateway unit did not become ready within ${READY_TIMEOUT}s; check: journalctl --user -u im-gateway -n 50"
 fi
 
 if command -v loginctl >/dev/null 2>&1; then
@@ -101,4 +111,4 @@ else
 fi
 
 echo "installed $UNIT"
-systemctl --user --no-pager status im-gateway || true
+echo "gateway is ready at http://$HTTP_ADDR (logs: journalctl --user -u im-gateway -f)"
