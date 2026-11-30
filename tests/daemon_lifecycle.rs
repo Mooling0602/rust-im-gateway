@@ -126,14 +126,18 @@ async fn interrupted_bootstrap_temp_file_recovers() -> Result<()> {
         let state = bootstrap::init(config.clone()).await?;
         state.pool.close().await;
     }
-    // 模拟"临时文件已写、入库未完成"：正式文件与 token 表都不存在，只留 .new。
+    // 模拟"临时文件已写、入库未完成"：正式文件与 token 表都不存在，只留
+    // 带本程序标记的 .new；标记证明它属于本次未完成的初始化，可以自动清理。
     let pool = bootstrap::open_database(&config).await?;
     fs::remove_file(&token_path)?;
     sqlx::query("DELETE FROM client_tokens")
         .execute(&pool)
         .await?;
     pool.close().await;
-    fs::write(&temp_path, "stale-from-aborted-init")?;
+    fs::write(
+        &temp_path,
+        "rust-im-gateway bootstrap client token v1\naborted-token\n",
+    )?;
 
     // 临时文件属于本库未完成的初始化，启动时清理并重新生成。
     let state = bootstrap::init(config).await?;
@@ -144,6 +148,42 @@ async fn interrupted_bootstrap_temp_file_recovers() -> Result<()> {
     assert!(token_path.exists(), "final file must be recreated");
     assert!(!temp_path.exists(), "stale temp file must be removed");
     state.pool.close().await;
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn foreign_temp_file_blocks_startup() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
+    let temp_path = dir.join("lifecycle.db.bootstrap-token.new");
+    {
+        let state = bootstrap::init(config.clone()).await?;
+        state.pool.close().await;
+    }
+    // 数据库重建后，不带标记的 .new 可能是旧库唯一的明文凭据：
+    // 来源不明时必须保留并报错，不能自动删除。
+    let pool = bootstrap::open_database(&config).await?;
+    fs::remove_file(&token_path)?;
+    sqlx::query("DELETE FROM client_tokens")
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    fs::write(&temp_path, "plaintext-from-an-old-database")?;
+
+    let err = match bootstrap::init(config).await {
+        Ok(_) => bail!("foreign temp file must block startup"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("unrecognized"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(
+        fs::read_to_string(&temp_path)?,
+        "plaintext-from-an-old-database"
+    );
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -223,12 +263,16 @@ async fn duplicate_temp_file_is_removed_when_contents_match() -> Result<()> {
         state.pool.close().await;
         content
     };
-    // 两份文件内容相同：.new 只是同一凭据的副本，清理它且不动正式文件。
+    // 两份文件内容相同：.new 只是同一凭据的副本；去重前正式文件的宽松权限
+    // 要先收紧，收紧失败时副本必须保留。
     fs::write(&temp_path, &content)?;
     fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644))?;
     let state = bootstrap::init(config).await?;
     assert_eq!(fs::read_to_string(&token_path)?, content);
     assert!(!temp_path.exists());
+    let mode = fs::metadata(&token_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "final file must be restricted before dedup");
     state.pool.close().await;
     fs::remove_dir_all(&dir)?;
     Ok(())

@@ -185,10 +185,11 @@ in {
           n=0
           while IFS= read -r line || [ -n "$line" ]; do
             n=$((n + 1))
-            case "$line" in ""|\#*) continue ;; esac
-            # 去掉行首空白；键必须是合法 shell 标识符。错误只报文件与行号，
-            # 不回显行内容，避免把密钥写进日志。
+            # 先去掉行首空白再判断空行与注释，缩进注释和纯空白行才不会误判。
             line=''${line#"''${line%%[![:space:]]*}"}
+            case "$line" in ""|\#*) continue ;; esac
+            # 键必须是合法 shell 标识符。错误只报文件与行号，不回显行内容，
+            # 避免把密钥写进日志。
             case "$line" in
               *=*) ;;
               *)

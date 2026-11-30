@@ -155,12 +155,9 @@ async fn seed_defaults(
                 );
             }
             let temp = bootstrap_token_temp_path(&path);
-            // 临时文件只存在于"写盘后、入库前"的窗口，属于本次未完成的初始化。
-            if temp.exists() {
-                fs::remove_file(&temp)
-                    .with_context(|| format!("remove stale {}", temp.display()))?;
-            }
-            write_secret_file(&temp, &token)?;
+            // 走到这里说明收尾阶段已确认不存在来源不明的文件：带标记的遗留
+            // 临时文件已被清理，这里独占创建，出现重名即报错而不是覆盖。
+            write_secret_file(&temp, &bootstrap_token_file_content(&token))?;
             Some((temp, path))
         } else {
             tracing::warn!(
@@ -193,10 +190,11 @@ async fn seed_defaults(
 
 /// 收尾上次中断的初始化：`.new` 临时文件只有通过校验才转正。
 ///
-/// 两份文件都在时先比较内容：相同则是同一凭据的副本，清理临时文件；不同
-/// 则各自可能都是某个库唯一的明文凭据，仅凭当前库的哈希不足以裁决，两份
-/// 都保留并报错，由用户确认后手动处理。正式文件缺失时才按库中行哈希转正，
-/// 转正前收紧为 0600。
+/// 带本程序标记的临时文件才能参与自动收尾；不带标记的内容来源不明，一律
+/// 保留并报错。两份文件都在时先收紧正式文件权限再比较内容：相同则是同一
+/// 凭据的副本，清理临时文件；不同则各自可能都是某个库唯一的明文凭据，仅
+/// 凭当前库的哈希不足以裁决，两份都保留并报错，由用户确认后手动处理。
+/// 正式文件缺失时才按库中行哈希转正，转正前收紧为 0600。
 async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result<()> {
     let temp = bootstrap_token_temp_path(path);
     if !temp.exists() {
@@ -211,6 +209,17 @@ async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result
         );
     }
     if path.exists() {
+        let final_meta =
+            fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+        if !final_meta.is_file() {
+            bail!(
+                "bootstrap token file {} is not a regular file; resolve manually",
+                path.display()
+            );
+        }
+        // 去重前先收紧正式文件权限；收紧失败时两份都保留。
+        #[cfg(unix)]
+        restrict_permissions(path)?;
         let final_content =
             fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let temp_content =
@@ -226,6 +235,16 @@ async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result
             temp.display()
         );
     }
+    let temp_content =
+        fs::read_to_string(&temp).with_context(|| format!("read {}", temp.display()))?;
+    let Some(token) = strip_bootstrap_token_marker(&temp_content) else {
+        // 占用了本程序的临时文件名却不是本程序写入的内容，来源不明，
+        // 可能是别处唯一的明文凭据，保留并报错。
+        bail!(
+            "unrecognized bootstrap token temp file {}; resolve manually",
+            temp.display()
+        );
+    };
     let Some((row_hash,)): Option<(String,)> = sqlx::query_as(
         "SELECT token_hash FROM client_tokens WHERE name = 'bootstrap' \
          ORDER BY created_at DESC LIMIT 1",
@@ -233,18 +252,14 @@ async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result
     .fetch_optional(pool)
     .await?
     else {
-        // 库还没有 token：交给本轮重建逻辑处理。
+        // 库还没有 token：带标记的临时文件属于本库未完成的初始化，直接清理。
+        fs::remove_file(&temp).with_context(|| format!("remove stale {}", temp.display()))?;
         return Ok(());
     };
-    let content = fs::read_to_string(&temp).with_context(|| format!("read {}", temp.display()))?;
-    if sha256_hex(content.trim_end_matches(['\r', '\n'])) == row_hash {
+    if sha256_hex(token) == row_hash {
         // 恢复场景里临时文件可能带着备份的宽松权限，转正前统一收紧。
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("restrict {}", temp.display()))?;
-        }
+        restrict_permissions(&temp)?;
         fs::rename(&temp, path).with_context(|| format!("finalize {}", path.display()))?;
         tracing::warn!(
             path = %path.display(),
@@ -257,6 +272,30 @@ async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result
         "unrecognized bootstrap token temp file; kept for manual review"
     );
     Ok(())
+}
+
+/// bootstrap token 文件的标记行：证明文件由本程序写入，可参与自动收尾。
+const BOOTSTRAP_TOKEN_MARKER: &str = "rust-im-gateway bootstrap client token v1";
+
+/// 组装凭据文件内容：标记行 + 明文；读取方据此确认文件来源。
+fn bootstrap_token_file_content(token: &str) -> String {
+    format!("{BOOTSTRAP_TOKEN_MARKER}\n{token}\n")
+}
+
+/// 去掉标记行得到明文；不是本程序格式的内容返回 `None`。
+fn strip_bootstrap_token_marker(content: &str) -> Option<&str> {
+    content
+        .strip_prefix(BOOTSTRAP_TOKEN_MARKER)?
+        .strip_prefix('\n')
+        .map(|token| token.trim_end_matches(['\r', '\n']))
+}
+
+/// 把文件权限收紧到 0600；失败时让调用方保留现场并报错。
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restrict {}", path.display()))
 }
 
 /// 领取文件按数据库命名：`im-gateway.db` → `im-gateway.db.bootstrap-token`，
