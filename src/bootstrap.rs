@@ -210,7 +210,10 @@ async fn seed_defaults(
 /// 保留并报错。两份文件都在时先收紧正式文件权限再比较内容：相同则是同一
 /// 凭据的副本，清理临时文件；不同则各自可能都是某个库唯一的明文凭据，仅
 /// 凭当前库的哈希不足以裁决，两份都保留并报错，由用户确认后手动处理。
-/// 正式文件缺失时才按库中行哈希转正，转正前收紧为 0600。
+/// 正式文件缺失时才按格式收尾：当前格式（标记 + 身份 + 明文）要求身份一致
+/// 且库中行哈希匹配；父版本两行格式与更早版本的纯明文没有身份声明，只有
+/// 哈希匹配才转正；库中没有对应行时一律保留并报错——快照可能回滚到创建
+/// token 之前，无法证明文件从未对应已提交的凭据。
 async fn finalize_bootstrap_token_file(
     pool: &SqlitePool,
     path: &Path,
@@ -263,61 +266,75 @@ async fn finalize_bootstrap_token_file(
     )
     .fetch_optional(pool)
     .await?;
-    if let Some((file_uuid, token)) = parse_bootstrap_token_file(&temp_content) {
-        // 标记只证明格式，数据库身份才能证明归属：身份不一致的文件可能属于
-        // 被移走或重建前的旧库，保留并报错。
-        if file_uuid != db_uuid {
-            bail!(
-                "bootstrap token temp file {} belongs to a different database; resolve manually",
-                temp.display()
-            );
-        }
-        match row_hash {
-            // 身份一致且库中行哈希匹配：本库未完成改名的初始化，收紧后转正。
-            Some(row_hash) if sha256_hex(token.as_str()) == row_hash => {
-                #[cfg(unix)]
-                restrict_permissions(&temp)?;
-                fs::rename(&temp, path).with_context(|| format!("finalize {}", path.display()))?;
-                tracing::warn!(
-                    path = %path.display(),
-                    "completed bootstrap token file from an interrupted init"
+    match parse_bootstrap_token_file(&temp_content) {
+        Some(MarkedTokenFile::WithIdentity {
+            db_uuid: file_uuid,
+            token,
+        }) => {
+            // 标记只证明格式，数据库身份才能证明归属：身份不一致的文件可能
+            // 属于被移走或重建前的旧库，保留并报错。
+            if file_uuid != db_uuid {
+                bail!(
+                    "bootstrap token temp file {} belongs to a different database; resolve manually",
+                    temp.display()
                 );
             }
-            // 身份一致但哈希不匹配：保留待人工确认。
-            Some(_) => tracing::warn!(
-                path = %temp.display(),
-                "unrecognized bootstrap token temp file; kept for manual review"
-            ),
-            // 身份一致且库还没有 token：本库未完成的初始化，清理后重建。
-            None => {
-                fs::remove_file(&temp)
-                    .with_context(|| format!("remove stale {}", temp.display()))?;
+            match row_hash {
+                // 身份一致且库中行哈希匹配：本库未完成改名的初始化，转正。
+                Some(row_hash) if sha256_hex(token.as_str()) == row_hash => {
+                    promote_temp_file(&temp, path)?;
+                }
+                // 身份一致但哈希不匹配：保留待人工确认。
+                Some(_) => tracing::warn!(
+                    path = %temp.display(),
+                    "unrecognized bootstrap token temp file; kept for manual review"
+                ),
+                // 身份一致但库里没有对应行：快照可能回滚到创建 token 之前，
+                // 文件也许是回滚前数据库唯一的明文凭据，快照回滚与本库中断
+                // 的初始化无法区分，保留并报错。
+                None => bail!(
+                    "bootstrap token temp file {} has no matching token record; it may be the only plaintext of a rolled-back database, resolve manually",
+                    temp.display()
+                ),
             }
         }
-        return Ok(());
-    }
-    // 旧版本（父版本）写入的临时文件只有明文：仅当哈希与库中行匹配才转正，
-    // 否则保留；没有对应行时无法证明归属，保留并报错。
-    let legacy_token = temp_content.trim_end_matches(['\r', '\n']);
-    match (&row_hash, legacy_token.is_empty()) {
-        (Some(row_hash), false) if sha256_hex(legacy_token) == *row_hash => {
-            #[cfg(unix)]
-            restrict_permissions(&temp)?;
-            fs::rename(&temp, path).with_context(|| format!("finalize {}", path.display()))?;
-            tracing::warn!(
-                path = %path.display(),
-                "completed legacy bootstrap token file from an interrupted init"
-            );
+        // 父版本两行格式与更早版本的纯明文都没有身份声明：只有哈希与库中行
+        // 匹配才转正；没有对应行时同样无法证明归属，保留并报错。
+        other => {
+            let token = match other {
+                Some(MarkedTokenFile::WithMarker { token }) => token,
+                _ => temp_content.trim_end_matches(['\r', '\n']).to_owned(),
+            };
+            if let Some(row_hash) = &row_hash
+                && !token.is_empty()
+                && sha256_hex(token.as_str()) == *row_hash
+            {
+                promote_temp_file(&temp, path)?;
+            } else if row_hash.is_none() {
+                bail!(
+                    "unrecognized bootstrap token temp file {}; resolve manually",
+                    temp.display()
+                );
+            } else {
+                tracing::warn!(
+                    path = %temp.display(),
+                    "unrecognized bootstrap token temp file; kept for manual review"
+                );
+            }
         }
-        (None, _) => bail!(
-            "unrecognized bootstrap token temp file {}; resolve manually",
-            temp.display()
-        ),
-        _ => tracing::warn!(
-            path = %temp.display(),
-            "unrecognized bootstrap token temp file; kept for manual review"
-        ),
     }
+    Ok(())
+}
+
+/// 把通过校验的临时文件收紧为 0600 后改名转正。
+fn promote_temp_file(temp: &Path, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    restrict_permissions(temp)?;
+    fs::rename(temp, path).with_context(|| format!("finalize {}", path.display()))?;
+    tracing::warn!(
+        path = %path.display(),
+        "completed bootstrap token file from an interrupted init"
+    );
     Ok(())
 }
 
@@ -329,15 +346,34 @@ fn bootstrap_token_file_content(db_uuid: &str, token: &str) -> String {
     format!("{BOOTSTRAP_TOKEN_MARKER}\n{db_uuid}\n{token}\n")
 }
 
-/// 解析凭据临时文件：返回 (数据库身份, 明文)；不是本程序格式返回 `None`。
-fn parse_bootstrap_token_file(content: &str) -> Option<(String, String)> {
+/// 凭据临时文件中带标记的内容；不带标记的纯明文属于更早版本。
+enum MarkedTokenFile {
+    /// 当前格式：标记 + 数据库身份 + 明文，身份可用于归属裁决。
+    WithIdentity { db_uuid: String, token: String },
+    /// 父版本格式：标记 + 明文，没有身份声明。
+    WithMarker { token: String },
+}
+
+/// 解析凭据临时文件；不是本程序格式返回 `None`。
+fn parse_bootstrap_token_file(content: &str) -> Option<MarkedTokenFile> {
     let rest = content
         .strip_prefix(BOOTSTRAP_TOKEN_MARKER)?
         .strip_prefix('\n')?;
+    // 尾部换行属于写盘格式，不参与内容判断。
+    let rest = rest.strip_suffix('\n').unwrap_or(rest);
     let mut lines = rest.splitn(2, '\n');
-    let db_uuid = lines.next()?.trim();
-    let token = lines.next()?.trim_end_matches(['\r', '\n']);
-    Some((db_uuid.to_owned(), token.to_owned()))
+    let first = lines.next()?.trim_end_matches('\r');
+    match lines.next() {
+        // 标记后还有两行：当前格式，第二行是数据库身份。
+        Some(second) => Some(MarkedTokenFile::WithIdentity {
+            db_uuid: first.trim().to_owned(),
+            token: second.trim_end_matches('\r').to_owned(),
+        }),
+        // 标记后只有一行：父版本格式，第二行就是明文。
+        None => Some(MarkedTokenFile::WithMarker {
+            token: first.to_owned(),
+        }),
+    }
 }
 
 /// 把文件权限收紧到 0600；失败时让调用方保留现场并报错。

@@ -117,7 +117,7 @@ async fn unclaimed_bootstrap_token_file_blocks_startup() -> Result<()> {
 }
 
 #[tokio::test]
-async fn interrupted_bootstrap_temp_file_recovers() -> Result<()> {
+async fn temp_file_without_token_record_blocks_startup() -> Result<()> {
     let dir = temp_dir();
     let config = file_config(&dir);
     let token_path = dir.join("lifecycle.db.bootstrap-token");
@@ -126,8 +126,8 @@ async fn interrupted_bootstrap_temp_file_recovers() -> Result<()> {
         let state = bootstrap::init(config.clone()).await?;
         state.pool.close().await;
     }
-    // 模拟"临时文件已写、入库未完成"：正式文件与 token 表都不存在，只留
-    // 带标记与本库身份的 .new；身份证明它属于本次未完成的初始化，可以清理。
+    // 模拟快照回滚：库回滚到创建 token 之前，数据库身份不变但没有对应行；
+    // 旁边的 .new 可能是回滚前数据库唯一的明文凭据。
     let pool = bootstrap::open_database(&config).await?;
     let (db_uuid,): (String,) = sqlx::query_as("SELECT value FROM db_meta WHERE key = 'db_uuid'")
         .fetch_one(&pool)
@@ -142,15 +142,16 @@ async fn interrupted_bootstrap_temp_file_recovers() -> Result<()> {
         format!("rust-im-gateway bootstrap client token v1\n{db_uuid}\naborted-token\n"),
     )?;
 
-    // 临时文件属于本库未完成的初始化，启动时清理并重新生成。
-    let state = bootstrap::init(config).await?;
-    let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_tokens")
-        .fetch_one(&state.pool)
-        .await?;
-    assert_eq!(tokens, 1);
-    assert!(token_path.exists(), "final file must be recreated");
-    assert!(!temp_path.exists(), "stale temp file must be removed");
-    state.pool.close().await;
+    // 身份一致也证明不了"从未对应已提交的凭据"：保留并报错，人工确认后处理。
+    let err = match bootstrap::init(config).await {
+        Ok(_) => bail!("temp file without token record must block startup"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("no matching token record"),
+        "unexpected error: {err:#}"
+    );
+    assert!(temp_path.exists(), "temp file must be kept");
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
@@ -258,7 +259,7 @@ async fn legacy_temp_file_is_promoted_when_hash_matches() -> Result<()> {
         let state = bootstrap::init(config.clone()).await?;
         let content = fs::read_to_string(&token_path)?;
         state.pool.close().await;
-        // 父版本的临时文件只有明文：取正式文件第三行的令牌来构造。
+        // 更早版本的临时文件只有明文：取正式文件第三行的令牌来构造。
         content
             .lines()
             .nth(2)
@@ -272,6 +273,40 @@ async fn legacy_temp_file_is_promoted_when_hash_matches() -> Result<()> {
     // 再次启动：哈希与库中行匹配的旧版临时文件收紧为 0600 后转正。
     let state = bootstrap::init(config).await?;
     assert!(token_path.exists(), "legacy temp file must be promoted");
+    assert!(!temp_path.exists());
+    let mode = fs::metadata(&token_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    state.pool.close().await;
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn parent_temp_file_is_promoted_when_hash_matches() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
+    let temp_path = dir.join("lifecycle.db.bootstrap-token.new");
+    let token = {
+        let state = bootstrap::init(config.clone()).await?;
+        let content = fs::read_to_string(&token_path)?;
+        state.pool.close().await;
+        // 直接父版本的临时文件是标记行 + 明文行两行：取明文来构造。
+        content
+            .lines()
+            .nth(2)
+            .context("token line missing")?
+            .to_owned()
+    };
+    fs::remove_file(&token_path)?;
+    fs::write(
+        &temp_path,
+        format!("rust-im-gateway bootstrap client token v1\n{token}\n"),
+    )?;
+
+    // 再次启动：哈希与库中行匹配的父版本临时文件收紧为 0600 后转正。
+    let state = bootstrap::init(config).await?;
+    assert!(token_path.exists(), "parent temp file must be promoted");
     assert!(!temp_path.exists());
     let mode = fs::metadata(&token_path)?.permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
