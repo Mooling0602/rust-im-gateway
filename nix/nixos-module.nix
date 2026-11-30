@@ -183,7 +183,18 @@ in {
         ${lib.optionalString (cfg.environmentFile != null) ''
           while IFS= read -r line || [ -n "$line" ]; do
             case "$line" in ""|\#*) continue ;; esac
-            export "$line" || exit 1
+            case "$line" in
+              *=*) ;;
+              *) echo "im-gateway-cli: invalid environment line: $line" >&2; exit 1 ;;
+            esac
+            key=''${line%%=*}
+            value=''${line#*=}
+            # systemd 语义：去掉成对的外层引号，引号内不做任何展开。
+            case "$value" in
+              \"*\") value=''${value#\"}; value=''${value%\"} ;;
+              \'*\') value=''${value#\'}; value=''${value%\'} ;;
+            esac
+            export "$key=$value" || exit 1
           done < ${cfg.environmentFile} || exit 1
         ''}
         exec ${cfg.package}/bin/im-gateway --config /etc/rust-im-gateway.toml "$@"

@@ -191,18 +191,23 @@ async fn seed_defaults(
     Ok(())
 }
 
-/// 收尾上次中断的初始化：`.new` 临时文件与库中 bootstrap 行哈希匹配才转正。
+/// 收尾上次中断的初始化：`.new` 临时文件只有通过校验才转正。
 ///
-/// 库非空且正式文件已存在时，临时文件是多余副本，直接清理；哈希不匹配的
-/// 临时文件来源不明，保留并报出路径。
+/// 与库中 bootstrap 行哈希匹配时，收紧为 0600 后改名转正——即使正式名已有
+/// 旧文件：它可能是旧备份，最新入库的明文以临时文件为准。哈希不匹配时，
+/// 正式文件存在则把临时文件当多余副本清理，否则保留并报出路径。
 async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result<()> {
     let temp = bootstrap_token_temp_path(path);
     if !temp.exists() {
         return Ok(());
     }
-    if path.exists() {
-        fs::remove_file(&temp).with_context(|| format!("remove stale {}", temp.display()))?;
-        return Ok(());
+    // 只接受普通文件：符号链接等特殊文件可能指向库外，转正前必须拒绝。
+    let meta = fs::symlink_metadata(&temp).with_context(|| format!("stat {}", temp.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "bootstrap token temp file {} is not a regular file; refusing to promote it",
+            temp.display()
+        );
     }
     let Some((row_hash,)): Option<(String,)> = sqlx::query_as(
         "SELECT token_hash FROM client_tokens WHERE name = 'bootstrap' \
@@ -216,17 +221,28 @@ async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result
     };
     let content = fs::read_to_string(&temp).with_context(|| format!("read {}", temp.display()))?;
     if sha256_hex(content.trim_end_matches(['\r', '\n'])) == row_hash {
+        // 恢复场景里临时文件可能带着备份的宽松权限，转正前统一收紧。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("restrict {}", temp.display()))?;
+        }
         fs::rename(&temp, path).with_context(|| format!("finalize {}", path.display()))?;
         tracing::warn!(
             path = %path.display(),
             "completed bootstrap token file from an interrupted init"
         );
-    } else {
-        tracing::warn!(
-            path = %temp.display(),
-            "unrecognized bootstrap token temp file; kept for manual review"
-        );
+        return Ok(());
     }
+    if path.exists() {
+        fs::remove_file(&temp).with_context(|| format!("remove stale {}", temp.display()))?;
+        return Ok(());
+    }
+    tracing::warn!(
+        path = %temp.display(),
+        "unrecognized bootstrap token temp file; kept for manual review"
+    );
     Ok(())
 }
 

@@ -4,6 +4,7 @@
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -159,13 +160,72 @@ async fn completed_bootstrap_temp_file_is_promoted_by_hash() -> Result<()> {
         state.pool.close().await;
         content
     };
-    // 模拟"入库已完成、改名被中断"：正式文件缺失，.new 的哈希与库中行匹配。
+    // 模拟"入库已完成、改名被中断"：正式文件缺失，.new 的哈希与库中行匹配；
+    // 备份恢复常带宽松权限，转正时必须收紧为 0600。
     fs::remove_file(&token_path)?;
     fs::write(&temp_path, &content)?;
+    fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o644))?;
 
     // 再次启动：哈希匹配的临时文件转正为正式凭据文件。
     let state = bootstrap::init(config).await?;
     assert!(token_path.exists(), "temp file must be promoted");
+    assert_eq!(fs::read_to_string(&token_path)?, content);
+    assert!(!temp_path.exists());
+    let mode = fs::metadata(&token_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "promoted file must be restricted to 0600");
+    state.pool.close().await;
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_final_file_is_replaced_by_matching_temp() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
+    let temp_path = dir.join("lifecycle.db.bootstrap-token.new");
+    let content = {
+        let state = bootstrap::init(config.clone()).await?;
+        let content = fs::read_to_string(&token_path)?;
+        state.pool.close().await;
+        content
+    };
+    // 模拟"旧正式文件是过期备份、.new 是最新入库明文"：入库后改名失败，
+    // 旁边又留着旧备份。与库中行匹配的临时文件必须优先转正。
+    fs::write(&token_path, "stale-backup")?;
+    fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644))?;
+    fs::write(&temp_path, &content)?;
+    fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o644))?;
+
+    let state = bootstrap::init(config).await?;
+    assert_eq!(
+        fs::read_to_string(&token_path)?,
+        content,
+        "matching temp file must win over the stale final file"
+    );
+    let mode = fs::metadata(&token_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(!temp_path.exists());
+    state.pool.close().await;
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmatched_temp_file_is_removed_when_final_exists() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
+    let temp_path = dir.join("lifecycle.db.bootstrap-token.new");
+    let content = {
+        let state = bootstrap::init(config.clone()).await?;
+        let content = fs::read_to_string(&token_path)?;
+        state.pool.close().await;
+        content
+    };
+    // 临时文件与库中行不匹配且正式文件存在：只是多余副本，清理且不动正式文件。
+    fs::write(&temp_path, "unrelated-junk")?;
+    let state = bootstrap::init(config).await?;
     assert_eq!(fs::read_to_string(&token_path)?, content);
     assert!(!temp_path.exists());
     state.pool.close().await;
