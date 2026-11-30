@@ -18,6 +18,9 @@ pub fn acquire_for_database(url: &str) -> Result<Option<InstanceLock>> {
     let Some(path) = crate::bootstrap::sqlite_file_path(url) else {
         return Ok(None);
     };
+    // 符号链接与原路径指向同一份数据：用真实路径做锁身份，避免旁路锁。
+    // 库尚未创建时 canonicalize 失败，保持解析路径即可。
+    let path = path.canonicalize().unwrap_or(path);
     // 锁文件按解析后的真实路径命名，URL 写法不同也能落到同一把锁。
     let path_display = path.display().to_string();
     let mut lock_name = path.into_os_string();

@@ -107,6 +107,7 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
         "status": if ready { "ready" } else { "not_ready" },
         "database": if db_ok { "ok" } else { "unavailable" },
         "dispatcher": if dispatcher_ok { "ok" } else { "stale" },
+        "instance_id": state.instance_id,
     });
     (status, Json(body))
 }

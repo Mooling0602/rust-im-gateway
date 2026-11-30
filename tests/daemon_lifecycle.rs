@@ -36,6 +36,78 @@ fn file_config(dir: &Path) -> Config {
 }
 
 #[tokio::test]
+async fn upgrading_from_0003_marks_old_dispatch_as_unknown() -> Result<()> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    // 建到 0003 为止的真实 schema，再应用 0004 迁移脚本，模拟从旧版本升级。
+    for sql in [
+        include_str!("../migrations/0001_init.sql"),
+        include_str!("../migrations/0002_job_retention_indexes.sql"),
+        include_str!("../migrations/0003_dispatch_token.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await?;
+    }
+    sqlx::query("INSERT INTO client_tokens (id, name, token_hash, created_at) VALUES ('t-1', 'test', 'hash', 1)")
+        .execute(&pool)
+        .await?;
+    // 0003 时代没有 send_started_at：旧进程可能已把这条任务发给上游。
+    sqlx::query(
+        "INSERT INTO outbound_jobs \
+         (id, client_token_id, platform, account, idempotency_key, target, \
+          payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+          created_at, updated_at, expires_at, dispatch_token) \
+         VALUES ('job-1', 't-1', 'mock', 'a', 'key-1', 'chat', x'00', x'00', \
+                 'DISPATCHED', 1, 0, 1, 1, 2, 'old')",
+    )
+    .execute(&pool)
+    .await?;
+
+    sqlx::raw_sql(include_str!("../migrations/0004_dispatch_send_started.sql"))
+        .execute(&pool)
+        .await?;
+
+    // 升级必须把旧在途任务保守标为"结果未知"，启动恢复按 FAILED 处理，
+    // 绝不能当成未发送回队自动重发。
+    let (send_started,): (i64,) =
+        sqlx::query_as("SELECT send_started_at FROM outbound_jobs WHERE id = 'job-1'")
+            .fetch_one(&pool)
+            .await?;
+    assert!(send_started > 0);
+    let (failed, requeued) = gateway::dispatch::recover_interrupted_jobs(&pool).await?;
+    assert_eq!((failed, requeued), (1, 0));
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_token_file_recovers_after_incomplete_init() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    {
+        let state = bootstrap::init(config.clone()).await?;
+        state.pool.close().await;
+    }
+    // 模拟"凭据文件已写、入库未完成"：清空 token 表但保留凭据文件。
+    let pool = bootstrap::open_database(&config).await?;
+    sqlx::query("DELETE FROM client_tokens")
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+
+    // 再次启动：残留文件按未完成初始化自动重建，而不是永久失败。
+    let state = bootstrap::init(config).await?;
+    let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_tokens")
+        .fetch_one(&state.pool)
+        .await?;
+    assert_eq!(tokens, 1);
+    state.pool.close().await;
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_deliveries_recover_by_send_state() -> Result<()> {
     let dir = temp_dir();
     let config = file_config(&dir);

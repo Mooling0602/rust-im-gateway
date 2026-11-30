@@ -10,6 +10,7 @@ use std::{
 
 use sqlx::SqlitePool;
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
+use uuid::Uuid;
 
 use crate::{config::Config, crypto::Crypto, throttle::LoginThrottle};
 
@@ -127,6 +128,8 @@ pub struct AppState {
     pub login_throttle: Arc<LoginThrottle>,
     /// 后台任务健康标记。
     pub health: Arc<Health>,
+    /// 本次进程的实例标识；`/readyz` 返回它，部署脚本用来确认应答者身份。
+    pub instance_id: String,
     /// 关闭广播；置 true 后 WS 会话与通道 worker 尽快退出。
     shutdown: Arc<watch::Sender<bool>>,
 }
@@ -143,6 +146,7 @@ impl AppState {
             channels: Arc::new(RwLock::new(HashMap::new())),
             login_throttle: Arc::new(LoginThrottle::new()),
             health: Arc::new(Health::default()),
+            instance_id: Uuid::now_v7().to_string(),
             shutdown: Arc::new(shutdown),
         }
     }

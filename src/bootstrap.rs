@@ -140,6 +140,12 @@ async fn seed_defaults(
             tracing::info!(token_id = %token_id, "seeded bootstrap client token from configuration");
         } else if let Some(db_path) = db_path {
             let path = bootstrap_token_path(db_path);
+            // 库里没有任何 token：已存在的文件只能是上次写盘后入库失败的残留，
+            // 删除后重新生成；库非空时不会进入这个分支。
+            if path.exists() {
+                fs::remove_file(&path)
+                    .with_context(|| format!("remove stale {}", path.display()))?;
+            }
             write_secret_file(&path, &token)?;
             tracing::warn!(
                 path = %path.display(),
@@ -238,11 +244,13 @@ fn decode_percent(input: &str) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
+        // 按字节解码：str 切片可能落在多字节字符中间，不能直接下标切。
         if bytes[index] == b'%'
             && index + 2 < bytes.len()
-            && let Ok(byte) = u8::from_str_radix(&input[index + 1..index + 3], 16)
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
         {
-            out.push(byte);
+            out.push(high * 16 + low);
             index += 3;
             continue;
         }
@@ -250,6 +258,15 @@ fn decode_percent(input: &str) -> Option<String> {
         index += 1;
     }
     String::from_utf8(out).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +296,22 @@ mod path_tests {
     fn bootstrap_token_file_is_named_after_the_database() {
         let path = bootstrap_token_path(Path::new("/data/im-gateway.db"));
         assert_eq!(path, Path::new("/data/im-gateway.db.bootstrap-token"));
+    }
+
+    #[test]
+    fn percent_decode_survives_multibyte_and_invalid_sequences() {
+        let resolve =
+            |url: &str| sqlite_file_path(url).map(|path| path.to_string_lossy().into_owned());
+        assert_eq!(
+            resolve("sqlite://%E4%B8%AD.db?mode=rwc").as_deref(),
+            Some("中.db")
+        );
+        // 非十六进制跟在 % 后按字面量保留，与 sqlx 一致；此前字节切片会 panic。
+        assert_eq!(resolve("sqlite://x%zz.db").as_deref(), Some("x%zz.db"));
+        assert_eq!(
+            resolve("sqlite://100%-中.db?mode=rwc").as_deref(),
+            Some("100%-中.db")
+        );
     }
 }
 

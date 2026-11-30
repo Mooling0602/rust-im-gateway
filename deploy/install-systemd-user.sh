@@ -47,6 +47,16 @@ echo "checking configuration..."
 HTTP_ADDR="$("$BIN" --config "$CONFIG" check | awk -F'"' '/^http_addr/{print $2; exit}')"
 HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:7080}"
 
+# 从 /readyz 提取实例标识，用于确认应答者是本次启动的实例而不是旧进程。
+instance_id() {
+    curl -fsS --max-time 2 "http://$HTTP_ADDR/readyz" 2>/dev/null \
+        | grep -o '"instance_id":"[^"]*"' | head -1 | cut -d'"' -f4
+}
+OLD_INSTANCE=""
+if [[ -n "$READY_URL" ]]; then
+    OLD_INSTANCE="$(instance_id || true)"
+fi
+
 escape_sed() {
     printf '%s' "$1" | sed 's/[&|\\]/\\&/g'
 }
@@ -90,7 +100,13 @@ while (( SECONDS < deadline )); do
     state="$(systemctl --user is-active im-gateway 2>/dev/null || true)"
     pid="$(systemctl --user show -p MainPID --value im-gateway)"
     if [[ "$state" == "active" && -n "$pid" && "$pid" != "0" && "$pid" == "$prev_pid" ]]; then
-        if [[ -z "$READY_URL" ]] || curl -fsS --max-time 2 "$READY_URL" >/dev/null 2>&1; then
+        if [[ -z "$READY_URL" ]]; then
+            ready=1
+            break
+        fi
+        # 应答者的实例标识必须变化：旧实例占着端口时不会误报就绪。
+        new_instance="$(instance_id || true)"
+        if [[ -n "$new_instance" && "$new_instance" != "$OLD_INSTANCE" ]]; then
             ready=1
             break
         fi

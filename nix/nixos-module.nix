@@ -174,11 +174,17 @@ in {
     };
 
     # 安装二进制与管理入口；包装器固定模块配置与 dataDir 工作目录，
-    # 相对数据库路径和服务解析到同一处，避免管理命令用错库。
+    # 相对数据库路径和服务解析到同一处；配置了 environmentFile 时自动加载，
+    # 让管理命令与 daemon 读到同一个 IM_GATEWAY_DATABASE_URL。
     environment.systemPackages = [
       cfg.package
       (pkgs.writeShellScriptBin "im-gateway-cli" ''
-        cd ${dataDir}
+        cd ${dataDir} || exit 1
+        ${lib.optionalString (cfg.environmentFile != null) ''
+          set -a
+          . ${cfg.environmentFile}
+          set +a
+        ''}
         exec ${cfg.package}/bin/im-gateway --config /etc/rust-im-gateway.toml "$@"
       '')
     ];

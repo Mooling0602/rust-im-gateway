@@ -155,7 +155,7 @@ sudo chmod 0440 /run/secrets/rust-im-gateway.env
 
 也可以用 sops-nix、agenix 等工具在 activation 阶段生成；不要用 `configFile` 或 `settings` 保存密钥。`IM_GATEWAY_DATABASE_URL` 等环境变量若在 `environmentFile` 中覆盖了数据库路径，用 CLI 时也要加载同一个文件。
 
-模块安装的配置路径固定为 `/etc/rust-im-gateway.toml`，并把网关二进制和 `im-gateway-cli` 包装器加入系统 PATH。包装器固定模块配置路径并切换到 `dataDir` 工作目录，相对数据库路径与服务解析到同一处；若 `environmentFile` 覆盖了 `IM_GATEWAY_DATABASE_URL`，用 CLI 前先手动 source 同一个文件。用服务用户身份管理 token，避免 root 创建属于 root 的 SQLite WAL 文件：
+模块安装的配置路径固定为 `/etc/rust-im-gateway.toml`，并把网关二进制和 `im-gateway-cli` 包装器加入系统 PATH。包装器固定模块配置路径并切换到 `dataDir` 工作目录（切换失败即退出），相对数据库路径与服务解析到同一处；配置了 `environmentFile` 时包装器会自动加载它，管理命令与 daemon 读到同一个 `IM_GATEWAY_DATABASE_URL`。用服务用户身份管理 token，避免 root 创建属于 root 的 SQLite WAL 文件：
 
 ```sh
 sudo -u rust-im-gateway im-gateway-cli client-token create --name rewards-monitor

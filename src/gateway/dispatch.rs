@@ -371,21 +371,23 @@ async fn fail_job(
 async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
     let now = now_ms();
 
-    // 1. 下发超时：未到最大尝试次数则回到 QUEUED，否则 FAILED。
-    let timed_out: Vec<(String, String, i64, String)> = sqlx::query_as(
-        "SELECT id, client_token_id, attempts, dispatch_token FROM outbound_jobs \
-         WHERE state = 'DISPATCHED' AND updated_at <= ?",
+    // 1. 下发超时：未开始发送的领取按次数回队或失败；已开始发送的结果未知，
+    //    不能安全地自动重发，一律 FAILED 提示幂等重发。
+    let timed_out: Vec<(String, String, i64, String, i64)> = sqlx::query_as(
+        "SELECT id, client_token_id, attempts, dispatch_token, send_started_at \
+         FROM outbound_jobs WHERE state = 'DISPATCHED' AND updated_at <= ?",
     )
     .bind(now - DISPATCH_TIMEOUT_MS)
     .fetch_all(&state.pool)
     .await?;
-    for (job_id, client_token_id, attempts, dispatch_token) in timed_out {
-        if attempts < MAX_ATTEMPTS {
+    for (job_id, client_token_id, attempts, dispatch_token, send_started) in timed_out {
+        if send_started == 0 && attempts < MAX_ATTEMPTS {
             let result = sqlx::query(
                 "UPDATE outbound_jobs \
                  SET state = 'QUEUED', next_attempt_at = ?, updated_at = ?, last_error = ?, \
                  dispatch_token = '', send_started_at = 0 \
-                WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
+                WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ? \
+                   AND send_started_at = 0",
             )
             .bind(now)
             .bind(now)
@@ -406,7 +408,13 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
                 );
             }
         } else {
-            let error = format!("dispatch timeout after {attempts} attempts");
+            // 已开始发送的任务即使到了尝试上限也不走"超时重试"，防止重发。
+            let error = if send_started > 0 {
+                "delivery timed out after send started; resend with the same idempotency key"
+                    .to_owned()
+            } else {
+                format!("dispatch timeout after {attempts} attempts")
+            };
             let result = sqlx::query(
                 "UPDATE outbound_jobs SET state = 'FAILED', updated_at = ?, last_error = ?, \
                  payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
@@ -555,6 +563,69 @@ mod tests {
     fn retry_delay_is_longer_than_a_slow_tick() {
         assert_eq!(retry_delay_ms(25), RETRY_DELAY_MS);
         assert!(retry_delay_ms(6_000) > 6_000);
+    }
+
+    #[tokio::test]
+    async fn sweep_fails_started_sends_and_requeues_unstarted_ones() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!().run(&pool).await?;
+        let state = AppState::new(Config::default(), pool, Crypto::from_key([7u8; 32]));
+
+        let token_id = Uuid::now_v7().to_string();
+        sqlx::query(
+            "INSERT INTO client_tokens (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&token_id)
+        .bind("test")
+        .bind("hash")
+        .bind(now_ms())
+        .execute(&state.pool)
+        .await?;
+        let now = now_ms();
+        for (job_id, started) in [("job-started", 1), ("job-unstarted", 0)] {
+            sqlx::query(
+                "INSERT INTO outbound_jobs \
+                 (id, client_token_id, platform, account, idempotency_key, target, \
+                  payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+                  created_at, updated_at, expires_at, dispatch_token, send_started_at) \
+                 VALUES (?, ?, 'mock', 'a', ?, 'chat', x'', x'', 'DISPATCHED', 1, 0, ?, ?, ?, ?, ?)",
+            )
+            .bind(job_id)
+            .bind(&token_id)
+            .bind(job_id)
+            .bind(now - 60_000)
+            .bind(now - 60_000)
+            .bind(now + 60_000)
+            .bind(format!("tok-{job_id}"))
+            .bind(started)
+            .execute(&state.pool)
+            .await?;
+        }
+
+        sweep_stale(&state).await?;
+
+        // 已开始发送：结果未知，不能自动重发，只能 FAILED 提示幂等重发。
+        let (job_state, error): (String, String) =
+            sqlx::query_as("SELECT state, last_error FROM outbound_jobs WHERE id = 'job-started'")
+                .fetch_one(&state.pool)
+                .await?;
+        assert_eq!(job_state, "FAILED");
+        assert!(error.contains("resend"), "hint missing: {error}");
+
+        // 确定未发送：回队并清掉本次领取。
+        let (job_state, attempts, dispatch_token): (String, i64, String) = sqlx::query_as(
+            "SELECT state, attempts, dispatch_token FROM outbound_jobs WHERE id = 'job-unstarted'",
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        assert_eq!(job_state, "QUEUED");
+        assert_eq!(attempts, 1);
+        assert_eq!(dispatch_token, "");
+        state.pool.close().await;
+        Ok(())
     }
 
     #[test]
