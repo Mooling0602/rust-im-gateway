@@ -284,10 +284,10 @@ async fn finalize_bootstrap_token_file(
                 Some(row_hash) if sha256_hex(token.as_str()) == row_hash => {
                     promote_temp_file(&temp, path)?;
                 }
-                // 身份一致但哈希不匹配：保留待人工确认。
-                Some(_) => tracing::warn!(
-                    path = %temp.display(),
-                    "unrecognized bootstrap token temp file; kept for manual review"
+                // 身份一致但哈希不匹配：可能是损坏或混入的旧凭据，保留并报错。
+                Some(_) => bail!(
+                    "bootstrap token temp file {} does not match the bootstrap record; resolve manually",
+                    temp.display()
                 ),
                 // 身份一致但库里没有对应行：快照可能回滚到创建 token 之前，
                 // 文件也许是回滚前数据库唯一的明文凭据，快照回滚与本库中断
@@ -316,9 +316,9 @@ async fn finalize_bootstrap_token_file(
                     temp.display()
                 );
             } else {
-                tracing::warn!(
-                    path = %temp.display(),
-                    "unrecognized bootstrap token temp file; kept for manual review"
+                bail!(
+                    "unrecognized bootstrap token temp file {}; does not match the bootstrap record, resolve manually",
+                    temp.display()
                 );
             }
         }

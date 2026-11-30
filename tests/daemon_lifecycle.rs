@@ -157,6 +157,42 @@ async fn temp_file_without_token_record_blocks_startup() -> Result<()> {
 }
 
 #[tokio::test]
+async fn temp_file_with_wrong_hash_blocks_startup() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
+    let temp_path = dir.join("lifecycle.db.bootstrap-token.new");
+    let (db_uuid,): (String,) = {
+        let state = bootstrap::init(config.clone()).await?;
+        let (uuid,): (String,) = sqlx::query_as("SELECT value FROM db_meta WHERE key = 'db_uuid'")
+            .fetch_one(&state.pool)
+            .await?;
+        state.pool.close().await;
+        (uuid,)
+    };
+    // 模拟损坏或混入的旧凭据：身份一致但明文与库中行哈希不匹配，且正式文件
+    // 缺失；此时服务即使启动也无法按正式路径领取可用 token。
+    fs::remove_file(&token_path)?;
+    fs::write(
+        &temp_path,
+        format!("rust-im-gateway bootstrap client token v1\n{db_uuid}\ncorrupted-token\n"),
+    )?;
+
+    // 保留文件并报错，让部署及时暴露需要人工处理的状态。
+    let err = match bootstrap::init(config).await {
+        Ok(_) => bail!("temp file with wrong hash must block startup"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("does not match the bootstrap record"),
+        "unexpected error: {err:#}"
+    );
+    assert!(temp_path.exists(), "temp file must be kept");
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn foreign_temp_file_blocks_startup() -> Result<()> {
     let dir = temp_dir();
     let config = file_config(&dir);
