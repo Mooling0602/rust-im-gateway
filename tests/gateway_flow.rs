@@ -12,7 +12,8 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::{
     WebSocketStream, connect_async,
     tungstenite::{
-        ClientRequestBuilder, Message,
+        ClientRequestBuilder, Error as WsError, Message,
+        error::ProtocolError,
         http::{StatusCode, Uri},
     },
 };
@@ -118,6 +119,22 @@ fn channel_config(account: &str, enabled: bool) -> ChannelConfig {
         display_name: format!("Mock {account}"),
         enabled,
         ..ChannelConfig::default()
+    }
+}
+
+/// 超过读取硬上限时，允许传输层已断开或关闭握手未完成，但其他错误仍需失败。
+fn is_expected_transport_close(error: &WsError) -> bool {
+    match error {
+        WsError::ConnectionClosed => true,
+        WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+        WsError::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionAborted
+        ),
+        _ => false,
     }
 }
 
@@ -742,7 +759,9 @@ async fn oversized_frame_beyond_read_cap_closes_the_connection() -> Result<()> {
                 break;
             }
             // 超过读取硬上限时只保证尽力发送 1009，传输层直接关闭也可接受。
-            Some(Err(_)) | None => break,
+            Some(Err(error)) if is_expected_transport_close(&error) => break,
+            Some(Err(error)) => bail!("unexpected websocket error after oversized frame: {error}"),
+            None => break,
             other => bail!("unexpected frame after oversized message: {other:?}"),
         }
     }

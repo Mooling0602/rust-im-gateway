@@ -46,9 +46,10 @@ async fn dispatcher_loop(state: AppState) {
     let mut interval = tokio::time::interval(Duration::from_millis(tick_ms));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tracing::info!(tick_ms, "gateway dispatcher started");
+    let mut route_cursor = None;
     loop {
         interval.tick().await;
-        match tick(&state).await {
+        match tick(&state, &mut route_cursor).await {
             Ok(()) => state.health.mark_dispatcher_tick(now_ms()),
             Err(err) => {
                 state.health.mark_dispatcher_failure();
@@ -59,12 +60,15 @@ async fn dispatcher_loop(state: AppState) {
 }
 
 /// 一轮调度：先收尾超时/过期任务，再领取到期 QUEUED 任务下发。
-async fn tick(state: &AppState) -> anyhow::Result<()> {
+async fn tick(state: &AppState, route_cursor: &mut Option<RouteKey>) -> anyhow::Result<()> {
     sweep_stale(state).await?;
     gc_terminal(state).await?;
 
     let now = now_ms();
-    let jobs = due_jobs(state, now).await?;
+    let jobs = due_jobs(state, now, route_cursor.as_ref()).await?;
+    let next_cursor = jobs
+        .last()
+        .map(|job| RouteKey::new(job.platform.clone(), job.account.clone()));
 
     let selected = jobs.len();
     let mut failed = 0;
@@ -74,15 +78,23 @@ async fn tick(state: &AppState) -> anyhow::Result<()> {
             tracing::error!(error = %err, "dispatch job failed");
         }
     }
+    if next_cursor.is_some() {
+        *route_cursor = next_cursor;
+    }
     ensure_batch_progress(selected, failed)
 }
 
 /// 按路由轮次领取到期任务，并保留全局批次上限。
 ///
 /// 只领取当前在线路由；先按 `route_rank` 让每条路由取一条，有积压的路由
-/// 再使用剩余名额。排序保证慢路由不会挡住其他路由，`LIMIT` 保证全局不超额。
-async fn due_jobs(state: &AppState, now: i64) -> anyhow::Result<Vec<DueJob>> {
-    let online: Vec<(String, String)> = {
+/// 再使用剩余名额。`route_cursor` 让下一轮从上一轮最后一条路由之后开始，
+/// 避免处于队首的低优先级路由要等所有积压清空才获选。`LIMIT` 保证全局不超额。
+async fn due_jobs(
+    state: &AppState,
+    now: i64,
+    route_cursor: Option<&RouteKey>,
+) -> anyhow::Result<Vec<DueJob>> {
+    let mut online: Vec<(String, String)> = {
         let channels = state.channels.read().await;
         channels
             .values()
@@ -93,18 +105,18 @@ async fn due_jobs(state: &AppState, now: i64) -> anyhow::Result<Vec<DueJob>> {
     if online.is_empty() {
         return Ok(Vec::new());
     }
+    online.sort();
+    if let Some(cursor) = route_cursor
+        && let Some(index) = online.iter().position(|(platform, account)| {
+            platform == &cursor.platform && account == &cursor.account
+        })
+    {
+        let len = online.len();
+        online.rotate_left((index + 1) % len);
+    }
 
-    let mut query = QueryBuilder::<Sqlite>::new(
-        "WITH due AS (SELECT id, client_token_id, platform, account, target, \
-                payload_nonce, payload_ciphertext, attempts, next_attempt_at, created_at, \
-                ROW_NUMBER() OVER (PARTITION BY platform, account \
-                    ORDER BY next_attempt_at, created_at, id) AS route_rank \
-         FROM outbound_jobs \
-         WHERE state = 'QUEUED' AND next_attempt_at <= ",
-    );
-    query.push_bind(now);
-    query.push(" AND expires_at > ").push_bind(now);
-    query.push(" AND (platform, account) IN (");
+    let mut query =
+        QueryBuilder::<Sqlite>::new("WITH routes(platform, account, route_order) AS (VALUES ");
     for (index, (platform, account)) in online.iter().enumerate() {
         if index > 0 {
             query.push(", ");
@@ -114,12 +126,26 @@ async fn due_jobs(state: &AppState, now: i64) -> anyhow::Result<Vec<DueJob>> {
             .push_bind(platform)
             .push(", ")
             .push_bind(account)
-            .push(")");
+            .push(", ")
+            .push_bind(i64::try_from(index).unwrap_or(i64::MAX));
+        query.push(")");
     }
     query.push(
-        ")) SELECT id, client_token_id, platform, account, target, \
+        "), due AS (SELECT j.id, j.client_token_id, j.platform, j.account, j.target, \
+                j.payload_nonce, j.payload_ciphertext, j.attempts, j.next_attempt_at, \
+                j.created_at, r.route_order, \
+                ROW_NUMBER() OVER (PARTITION BY j.platform, j.account \
+                    ORDER BY j.next_attempt_at, j.created_at, j.id) AS route_rank \
+         FROM outbound_jobs j \
+         JOIN routes r ON r.platform = j.platform AND r.account = j.account \
+         WHERE j.state = 'QUEUED' AND j.next_attempt_at <= ",
+    );
+    query.push_bind(now);
+    query.push(" AND j.expires_at > ").push_bind(now);
+    query.push(
+        ") SELECT id, client_token_id, platform, account, target, \
                 payload_nonce, payload_ciphertext, attempts \
-         FROM due ORDER BY route_rank, next_attempt_at, created_at, id LIMIT ",
+         FROM due ORDER BY route_rank, route_order, next_attempt_at, created_at, id LIMIT ",
     );
     query.push_bind(BATCH_SIZE);
 
@@ -568,7 +594,8 @@ mod tests {
         .await
         .expect("create trigger");
 
-        assert!(tick(&state).await.is_err());
+        let mut cursor = None;
+        assert!(tick(&state, &mut cursor).await.is_err());
         state.pool.close().await;
     }
 
@@ -577,10 +604,10 @@ mod tests {
         let (state, token_id, _receivers) = state_with_online_routes(32).await?;
         let now = now_ms();
         for _ in 0..BATCH_SIZE {
-            insert_due_job(&state, &token_id, "route-0", now).await?;
+            insert_due_job(&state, &token_id, "route-00", now).await?;
         }
 
-        let jobs = due_jobs(&state, now).await?;
+        let jobs = due_jobs(&state, now, None).await?;
         assert_eq!(jobs.len(), usize::try_from(BATCH_SIZE).expect("batch size"));
         state.pool.close().await;
         Ok(())
@@ -591,11 +618,44 @@ mod tests {
         let (state, token_id, _receivers) = state_with_online_routes(64).await?;
         let now = now_ms();
         for index in 0..64 {
-            insert_due_job(&state, &token_id, &format!("route-{index}"), now).await?;
+            insert_due_job(&state, &token_id, &format!("route-{index:02}"), now).await?;
         }
 
-        let jobs = due_jobs(&state, now).await?;
+        let jobs = due_jobs(&state, now, None).await?;
         assert_eq!(jobs.len(), usize::try_from(BATCH_SIZE).expect("batch size"));
+        state.pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn route_rotation_reaches_the_next_route_in_the_second_round() -> Result<()> {
+        let (state, token_id, _receivers) = state_with_online_routes(33).await?;
+        let now = now_ms();
+        for account in 0..32 {
+            for _ in 0..4 {
+                insert_due_job(&state, &token_id, &format!("route-{account:02}"), now).await?;
+            }
+        }
+        let late = "route-32".to_owned();
+        insert_due_job(&state, &token_id, &late, now + 1).await?;
+
+        let first = due_jobs(&state, now + 10, None).await?;
+        assert_eq!(
+            first.len(),
+            usize::try_from(BATCH_SIZE).expect("batch size")
+        );
+        assert!(
+            !first.iter().any(|job| job.account == late.as_str()),
+            "first round should not reach the late route"
+        );
+        let cursor = first
+            .last()
+            .map(|job| RouteKey::new(job.platform.clone(), job.account.clone()));
+        let second = due_jobs(&state, now + 10, cursor.as_ref()).await?;
+        assert!(
+            second.iter().any(|job| job.account == late.as_str()),
+            "late route should be selected in the second round"
+        );
         state.pool.close().await;
         Ok(())
     }
@@ -613,7 +673,7 @@ mod tests {
         let mut receivers = Vec::with_capacity(route_count);
         let mut channels = state.channels.write().await;
         for index in 0..route_count {
-            let key = RouteKey::new("mock", format!("route-{index}"));
+            let key = RouteKey::new("mock", format!("route-{index:02}"));
             let (tx, rx) = mpsc::channel(8);
             channels.insert(
                 key.clone(),
