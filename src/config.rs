@@ -153,6 +153,9 @@ impl Default for ChannelConfig {
     }
 }
 
+/// 当前编译进二进制的 adapter 名单；`channel::build_adapter` 必须与它保持一致，有测试守护。
+pub const KNOWN_ADAPTERS: &[&str] = &["mock"];
+
 /// 平台标识只允许小写字母、数字、下划线和连字符。
 pub fn valid_platform(value: &str) -> bool {
     (1..=32).contains(&value.len())
@@ -186,20 +189,29 @@ impl Default for LoggingConfig {
 }
 
 impl Config {
-    /// 从 TOML 文件加载配置并应用环境变量覆盖。
+    /// 从 TOML 文件加载配置并应用环境变量覆盖；文件缺失时直接报错。
+    ///
+    /// 显式传入的 `--config` 必须存在：配置路径打错时应当场失败。
     pub fn load(path: &Path) -> Result<Self> {
-        let mut config = if path.exists() {
-            let raw = fs::read_to_string(path)
-                .with_context(|| format!("read config {}", path.display()))?;
-            toml::from_str(&raw).map_err(|err| config_parse_error(path, &raw, err))?
-        } else {
-            eprintln!(
-                "warning: config file {} not found, using defaults and environment overrides",
-                path.display()
-            );
-            Config::default()
-        };
+        let raw =
+            fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
+        let mut config: Config =
+            toml::from_str(&raw).map_err(|err| config_parse_error(path, &raw, err))?;
+        config.apply_env();
+        config.validate()?;
+        Ok(config)
+    }
 
+    /// 未显式指定 `--config` 时的加载方式：默认路径缺失时退回内建默认值。
+    pub fn load_or_default(path: &Path) -> Result<Self> {
+        if path.exists() {
+            return Self::load(path);
+        }
+        eprintln!(
+            "warning: config file {} not found, using defaults and environment overrides",
+            path.display()
+        );
+        let mut config = Config::default();
         config.apply_env();
         config.validate()?;
         Ok(config)
@@ -270,11 +282,13 @@ impl Config {
                     channel.account
                 );
             }
-            if channel.adapter.trim().is_empty() {
+            if !KNOWN_ADAPTERS.contains(&channel.adapter.as_str()) {
                 bail!(
-                    "channel {}/{} has an empty adapter name",
+                    "unknown channel adapter `{}` for {}/{}: known adapters are {}",
+                    channel.adapter,
                     channel.platform,
-                    channel.account
+                    channel.account,
+                    KNOWN_ADAPTERS.join(", ")
                 );
             }
             if !routes.insert((channel.platform.clone(), channel.account.clone())) {
@@ -476,6 +490,23 @@ mod tests {
         let mut config = Config::default();
         config.channels.push(config.channels[0].clone());
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn unknown_adapter_is_rejected_by_validation() {
+        let mut config = Config::default();
+        config.channels[0].adapter = "not-installed".to_owned();
+        let err = config.validate().expect_err("unknown adapter must fail");
+        assert!(format!("{err:#}").contains("known adapters"));
+    }
+
+    #[test]
+    fn missing_explicit_config_is_an_error() {
+        let path =
+            std::env::temp_dir().join(format!("im-gateway-missing-{}", uuid::Uuid::now_v7()));
+        assert!(Config::load(&path).is_err());
+        // 未显式指定 --config 时，默认路径缺失退回开发用默认值。
+        assert!(Config::load_or_default(&path).is_ok());
     }
 
     #[test]

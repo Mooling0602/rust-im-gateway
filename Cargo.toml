@@ -3,7 +3,7 @@ name = "rust-im-gateway"
 version = "0.1.0"
 edition = "2024"
 # askama 0.16 与 sqlx 0.8 的 MSRV 为 1.88；实际工具链是 stable 1.92。
-rust-version = "1.88"
+rust-version = "1.89"
 description = "IM egress gateway: services use one WebSocket API, the gateway owns upstream channel credentials and sessions."
 license = "MIT"
 

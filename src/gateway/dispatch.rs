@@ -503,6 +503,26 @@ pub(crate) fn broadcast(
     });
 }
 
+/// 启动时把上一进程遗留的在途任务标记为 FAILED。
+///
+/// 发送结果未知（可能已到达上游），不能安全地自动重试；标记 FAILED 后由
+/// 客户端用相同幂等键重发，服务端会复用原 job_id 原地重开。
+pub async fn fail_interrupted_jobs(pool: &sqlx::SqlitePool) -> anyhow::Result<u64> {
+    let result = sqlx::query(
+        "UPDATE outbound_jobs SET state = 'FAILED', \
+         last_error = 'gateway restarted before delivery completed; \
+         resend with the same idempotency key to retry', \
+         updated_at = ?, payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+         WHERE state = 'DISPATCHED'",
+    )
+    .bind(now_ms())
+    .bind(Vec::<u8>::new())
+    .bind(Vec::<u8>::new())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

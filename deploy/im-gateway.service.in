@@ -4,9 +4,11 @@ Description=rust-im-gateway
 [Service]
 Type=simple
 WorkingDirectory=@APP_DIR@
+# 固定 XDG 根目录：linger 开机自启时用户会话环境变量不可靠，确保 daemon 与 CLI 解析到同一个全局数据目录。
+Environment=XDG_CONFIG_HOME=@CONFIG_HOME@
 ExecStart=@BIN@ --config @CONFIG@ server
-StandardOutput=append:@LOG@
-StandardError=append:@LOG@
+StandardOutput=journal
+StandardError=journal
 Restart=always
 RestartSec=3
 TimeoutStopSec=10

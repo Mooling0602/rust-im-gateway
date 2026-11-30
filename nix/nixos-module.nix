@@ -173,8 +173,13 @@ in {
       group = cfg.group;
     };
 
-    # 安装二进制，便于以服务用户身份运行 client-token。
-    environment.systemPackages = [cfg.package];
+    # 安装二进制与管理入口；包装器固定模块配置，避免管理命令用错数据库。
+    environment.systemPackages = [
+      cfg.package
+      (pkgs.writeShellScriptBin "im-gateway-cli" ''
+        exec ${cfg.package}/bin/im-gateway --config /etc/rust-im-gateway.toml "$@"
+      '')
+    ];
 
     systemd.tmpfiles.rules = [
       "d ${dataDir} 0700 ${cfg.user} ${cfg.group} -"

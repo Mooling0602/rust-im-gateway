@@ -30,7 +30,7 @@ cp im-gateway.example.toml "$APP_DIR/im-gateway.toml"
 cargo run -- server
 ```
 
-首次启动会在全局目录创建 `im-gateway.db`、`master.key`，并打印一次性 bootstrap client token。打开 `http://127.0.0.1:7080/ui` 查看通道和任务；未配置管理员密码时也会打印一次性 WebUI 密码。
+首次启动会在全局目录创建 `im-gateway.db`、`master.key`，并把生成的一次性 bootstrap client token 写成 0600 的 `bootstrap-client-token` 文件（日志只记录路径，不回显明文）。打开 `http://127.0.0.1:7080/ui` 查看通道和任务；未配置管理员密码时也会打印一次性 WebUI 密码。
 
 示例配置内置两个 mock 通道 `mock/mock-a` 和 `mock/mock-b`。用任意语言的 WebSocket 客户端连接 `ws://127.0.0.1:7080/v1/connect`，在 `Authorization: Bearer <client_token>` 中带上 token，按[协议文档](docs/protocol/client-ws-v1alpha4.md)发送 `message.send`。
 
@@ -57,8 +57,8 @@ cp im-gateway.example.toml "$APP_DIR/im-gateway.toml"
 - 需要 systemd 和可用的 user manager；要保证退出登录、重启后仍运行，用户需要 linger（脚本会尝试开启）。
 - 如果已经手动启动了 `server`，先停掉，避免端口冲突。
 - 升级或移动仓库后，重新 `cargo build --release` 再运行脚本；脚本会覆盖 `~/.config/systemd/user/im-gateway.service` 并重启服务。
-- 状态、日志和重启：`systemctl --user status im-gateway`、`tail -f "${XDG_CONFIG_HOME:-$HOME/.config}/rust-im-gateway/gateway.log"`、`systemctl --user restart im-gateway`。日志也包含首次打开 WebUI 登录页时生成的一次性密码；生产环境应配置 `webui.admin_password_hash`，不要依赖一次性密码。
-- 网关按单实例设计；不要让两个 daemon 同时使用同一个数据库和端口。
+- 状态、日志和重启：`systemctl --user status im-gateway`、`journalctl --user -u im-gateway -f`、`systemctl --user restart im-gateway`。日志也包含首次打开 WebUI 登录页时生成的一次性密码；生产环境应配置 `webui.admin_password_hash`，不要依赖一次性密码。
+- 网关按单实例设计；daemon 启动时对数据库取文件锁，同一数据库的第二个实例会直接启动失败。不要让两个 daemon 同时使用同一个端口。
 - `client-token` 命令直接使用 SQLite WAL 连接，可在 daemon 运行时执行；新 token 在下一次 WS 鉴权立即可用，吊销也在下一次请求时生效，不需要重启 daemon。
 - WebUI 与 CLI 共享同一个 daemon/数据库；当前 token 管理入口在 CLI，WebUI 负责登录、状态、任务与通道展示。
 - 默认配置、SQLite 和 master key 都在 `${XDG_CONFIG_HOME:-$HOME/.config}/rust-im-gateway/`；生产环境可以把 `database.url` 和 `master_key_file` 改到独立的持久目录。不要把真实凭据提交到仓库。
@@ -131,7 +131,7 @@ cargo run -- client-token list
 cargo run -- client-token revoke <id>
 ```
 
-`client-token create` 把原始 token 只写到 stdout，id/name 和一次性提示写到 stderr；数据库只保存 SHA-256。`list` 不显示哈希，`revoke` 按 id 吊销。token 管理命令不依赖 daemon 运行，因为 SQLite 使用 WAL 并设置了 busy timeout；默认与 daemon 使用同一个全局配置。若 daemon 显式指定了 `--config`，CLI 也要传同一个配置，确保 `database.url` 一致。
+`client-token create` 把原始 token 只写到 stdout，id/name 和一次性提示写到 stderr；数据库只保存 SHA-256。`list` 不显示哈希，`revoke` 按 id 吊销。token 管理命令不依赖 daemon 运行，因为 SQLite 使用 WAL 并设置了 busy timeout；默认与 daemon 使用同一个全局配置。若 daemon 显式指定了 `--config`，CLI 也要传同一个配置，确保 `database.url` 一致；数据库不存在时 `client-token` 直接报错而不是新建，避免悄悄另建一份库。
 
 ## Nix
 

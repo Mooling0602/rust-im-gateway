@@ -208,6 +208,15 @@ async fn serve(socket: WebSocket, state: AppState, session: Session) {
                     break;
                 }
             }
+            _ = crate::state::wait_for_shutdown(state.shutdown_receiver()) => {
+                // 停机时主动关闭会话，axum 的优雅停机不必等客户端先断开。
+                let close = Message::Close(Some(CloseFrame {
+                    code: 1001,
+                    reason: "server shutting down".into(),
+                }));
+                let _ = tokio::time::timeout(super::SEND_TIMEOUT, sink.send(close)).await;
+                break;
+            }
         }
     }
 }

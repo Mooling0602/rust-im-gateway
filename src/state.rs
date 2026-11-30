@@ -9,7 +9,7 @@ use std::{
 };
 
 use sqlx::SqlitePool;
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 use crate::{config::Config, crypto::Crypto, throttle::LoginThrottle};
 
@@ -110,6 +110,11 @@ impl Health {
     }
 }
 
+/// 等待关闭广播；发送端被丢弃时按已关闭处理，避免调用方永久挂起。
+pub async fn wait_for_shutdown(mut receiver: watch::Receiver<bool>) {
+    let _ = receiver.wait_for(|shutting| *shutting).await;
+}
+
 /// axum handler 共享状态。
 #[derive(Clone)]
 pub struct AppState {
@@ -122,11 +127,14 @@ pub struct AppState {
     pub login_throttle: Arc<LoginThrottle>,
     /// 后台任务健康标记。
     pub health: Arc<Health>,
+    /// 关闭广播；置 true 后 WS 会话与通道 worker 尽快退出。
+    shutdown: Arc<watch::Sender<bool>>,
 }
 
 impl AppState {
     pub fn new(config: Config, pool: SqlitePool, crypto: Crypto) -> Self {
         let (events, _) = broadcast::channel(256);
+        let (shutdown, _) = watch::channel(false);
         Self {
             config: Arc::new(config),
             pool,
@@ -135,6 +143,22 @@ impl AppState {
             channels: Arc::new(RwLock::new(HashMap::new())),
             login_throttle: Arc::new(LoginThrottle::new()),
             health: Arc::new(Health::default()),
+            shutdown: Arc::new(shutdown),
         }
+    }
+
+    /// 订阅关闭通知；每个 WS 会话与通道 worker 各持一个接收端。
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
+    /// 广播关闭；在途发送自然完成，新的领取与下发随即停止。
+    pub fn begin_shutdown(&self) {
+        let _ = self.shutdown.send(true);
+    }
+
+    /// 是否已进入关闭流程。
+    pub fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
     }
 }

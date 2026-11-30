@@ -1,8 +1,8 @@
 //! 启动引导：连接 SQLite、执行迁移、加载主密钥与初始化客户端 token。
 
-use std::{fs, path::Path, str::FromStr, time::Duration};
+use std::{fs, io::Write, path::Path, str::FromStr, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sqlx::{
     SqlitePool,
@@ -15,7 +15,21 @@ use crate::{config::Config, crypto::Crypto, hash::sha256_hex, state::AppState};
 /// 连接数据库、跑迁移、确保默认数据存在，返回可用的共享状态。
 pub async fn init(config: Config) -> Result<AppState> {
     let pool = open_database(&config).await?;
-    seed_defaults(&pool, config.gateway.bootstrap_client_token.as_deref()).await?;
+    // 上一进程的在途任务结果未知，统一标记 FAILED，由客户端用幂等键重发。
+    let interrupted = crate::gateway::dispatch::fail_interrupted_jobs(&pool).await?;
+    if interrupted > 0 {
+        tracing::warn!(
+            count = interrupted,
+            "marked interrupted deliveries as failed"
+        );
+    }
+    let db_path = sqlite_file_path(&config.database.url);
+    seed_defaults(
+        &pool,
+        config.gateway.bootstrap_client_token.as_deref(),
+        db_path,
+    )
+    .await?;
     let crypto = Crypto::load_or_create(&config.gateway)?;
     Ok(AppState::new(config, pool, crypto))
 }
@@ -29,8 +43,31 @@ pub async fn open_database(config: &Config) -> Result<SqlitePool> {
     Ok(pool)
 }
 
+/// 为管理命令打开已存在的数据库；库不存在时报错而不是新建。
+///
+/// `client-token` 指错路径时应当场失败，避免在不同目录悄悄另建一份库。
+pub async fn open_existing(config: &Config) -> Result<SqlitePool> {
+    if let Some(path) = sqlite_file_path(&config.database.url)
+        && !Path::new(path).exists()
+    {
+        bail!(
+            "database not found: {path}; start the gateway once or pass the same --config as the daemon"
+        );
+    }
+    let pool = connect_inner(config, false).await?;
+    if config.database.auto_migrate {
+        run_migrations_on(&pool).await?;
+    }
+    Ok(pool)
+}
+
 /// 建立 SQLite 连接池；自动创建父目录、开启 WAL 与外键。
 pub async fn connect(config: &Config) -> Result<SqlitePool> {
+    connect_inner(config, true).await
+}
+
+/// `create` 控制库文件不存在时是创建还是报错。
+async fn connect_inner(config: &Config, create: bool) -> Result<SqlitePool> {
     if let Some(path) = sqlite_file_path(&config.database.url)
         && let Some(parent) = Path::new(path).parent()
         && !parent.as_os_str().is_empty()
@@ -45,7 +82,7 @@ pub async fn connect(config: &Config) -> Result<SqlitePool> {
 
     let options = SqliteConnectOptions::from_str(&config.database.url)
         .with_context(|| format!("parse database url {}", config.database.url))?
-        .create_if_missing(true)
+        .create_if_missing(create)
         .journal_mode(SqliteJournalMode::Wal)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
@@ -71,7 +108,14 @@ async fn run_migrations_on(pool: &SqlitePool) -> Result<()> {
 }
 
 /// 确保至少有一个可用的开发客户端 token。
-async fn seed_defaults(pool: &SqlitePool, bootstrap_token: Option<&str>) -> Result<()> {
+///
+/// 生成的 bootstrap token 写成数据库旁 0600 的 `bootstrap-client-token`
+/// 文件；日志只记录路径，不回显明文。
+async fn seed_defaults(
+    pool: &SqlitePool,
+    bootstrap_token: Option<&str>,
+    db_path: Option<&str>,
+) -> Result<()> {
     let token_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_tokens")
         .fetch_one(pool)
         .await?;
@@ -91,17 +135,48 @@ async fn seed_defaults(pool: &SqlitePool, bootstrap_token: Option<&str>) -> Resu
         .bind(now)
         .execute(pool)
         .await?;
-        if bootstrap_token.is_some() {
+        let generated = !matches!(bootstrap_token, Some(token) if !token.is_empty());
+        if !generated {
             tracing::info!(token_id = %token_id, "seeded bootstrap client token from configuration");
+        } else if let Some(db_path) = db_path {
+            let mut path = std::path::PathBuf::from(db_path);
+            path.set_file_name("bootstrap-client-token");
+            write_secret_file(&path, &token)?;
+            tracing::warn!(
+                path = %path.display(),
+                token_id = %token_id,
+                "generated bootstrap client token; saved with 0600 permissions"
+            );
         } else {
             tracing::warn!(
-                client_token = %token,
                 token_id = %token_id,
-                "generated bootstrap client token; copy it now, it will not be printed again"
+                "generated bootstrap client token for an in-memory database; it is not persisted"
             );
         }
     }
 
+    Ok(())
+}
+
+/// 把密文值写成 0600 文件；调用方日志只记路径，不得回显内容。
+fn write_secret_file(path: &Path, value: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.write_all(value.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 
@@ -112,7 +187,7 @@ pub fn generate_client_token() -> Result<String> {
     Ok(format!("im_gateway_{}", URL_SAFE_NO_PAD.encode(random)))
 }
 
-fn sqlite_file_path(url: &str) -> Option<&str> {
+pub(crate) fn sqlite_file_path(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("sqlite://")?;
     let path = rest.split('?').next()?;
     if path.is_empty() || path == ":memory:" {

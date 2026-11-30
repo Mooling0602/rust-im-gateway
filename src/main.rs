@@ -17,11 +17,16 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", config::hash_password(&password)?);
         return Ok(());
     }
-    let config_path = match config {
-        Some(path) => path,
-        None => xdg::config_file()?,
+    let (config_path, explicit) = match config {
+        Some(path) => (path, true),
+        None => (xdg::config_file()?, false),
     };
-    let config = Config::load(&config_path)?;
+    // 显式指定的配置缺失时必须失败；默认路径缺失才退回开发用默认值。
+    let config = if explicit {
+        Config::load(&config_path)?
+    } else {
+        Config::load_or_default(&config_path)?
+    };
 
     match command {
         Command::Server => {

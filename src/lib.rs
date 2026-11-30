@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod error;
 pub mod gateway;
 pub mod hash;
+pub mod lock;
 pub mod server;
 pub mod state;
 pub mod telemetry;

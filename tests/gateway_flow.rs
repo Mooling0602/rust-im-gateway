@@ -39,6 +39,7 @@ struct TestCenter {
     addr: SocketAddr,
     server: JoinHandle<()>,
     dispatcher: JoinHandle<()>,
+    state: AppState,
 }
 
 impl TestCenter {
@@ -95,13 +96,14 @@ impl TestCenter {
                 tracing::error!(error = %err, "test server stopped");
             }
         });
-        let dispatcher = gateway::spawn(state);
+        let dispatcher = gateway::spawn(state.clone());
 
         Ok(Self {
             pool,
             addr,
             server,
             dispatcher,
+            state,
         })
     }
 
@@ -763,6 +765,31 @@ async fn oversized_frame_beyond_read_cap_closes_the_connection() -> Result<()> {
             Some(Err(error)) => bail!("unexpected websocket error after oversized frame: {error}"),
             None => break,
             other => bail!("unexpected frame after oversized message: {other:?}"),
+        }
+    }
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_closes_sessions_with_1001() -> Result<()> {
+    let center = TestCenter::start().await?;
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    center.state.begin_shutdown();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let next = tokio::time::timeout(remaining, client.next())
+            .await
+            .context("timed out waiting for shutdown close")?;
+        match next {
+            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+            Some(Ok(Message::Close(Some(frame)))) => {
+                assert_eq!(u16::from(frame.code), 1001);
+                assert_eq!(frame.reason.as_str(), "server shutting down");
+                break;
+            }
+            other => bail!("unexpected frame during shutdown: {other:?}"),
         }
     }
     center.shutdown().await;

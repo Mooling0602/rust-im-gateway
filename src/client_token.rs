@@ -34,7 +34,7 @@ pub struct TokenInfo {
 
 /// 执行 `client-token` 子命令。
 pub async fn run(config: &Config, command: ClientTokenCommand) -> Result<()> {
-    let pool = bootstrap::open_database(config).await?;
+    let pool = bootstrap::open_existing(config).await?;
     match command {
         ClientTokenCommand::Create { name } => {
             let created = create_token(&pool, &name).await?;

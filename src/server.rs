@@ -23,25 +23,47 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         );
     }
 
+    // 实例锁在写库与通道初始化之前取得，并持有到进程退出。
+    let _instance_lock = crate::lock::acquire_for_database(&config.database.url)?;
     let state = bootstrap::init(config).await?;
-    channel::start_all(&state).await?;
+    let supervisors = channel::start_all(&state).await?;
     let dispatcher = gateway::spawn(state.clone());
 
-    let app = app(state);
+    let app = app(state.clone());
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, "http server listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("http server")?;
+    let shutdown_receiver = state.shutdown_receiver();
+    let serve = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                crate::state::wait_for_shutdown(shutdown_receiver).await;
+            })
+            .await
+    });
+
+    shutdown_signal().await;
+    // 收尾顺序：先停 dispatcher 领取，再通知 WS 会话与通道 worker，最后有界排空。
+    state.begin_shutdown();
     dispatcher.abort();
     let _ = dispatcher.await;
+    match tokio::time::timeout(WS_CLOSE_WAIT, serve).await {
+        Ok(Ok(result)) => result.context("http server")?,
+        Ok(Err(join_error)) => return Err(anyhow::anyhow!("http server task: {join_error}")),
+        Err(_) => tracing::warn!("http connections did not close in time; continuing shutdown"),
+    }
+    channel::shutdown_all(&state, supervisors, CHANNEL_DRAIN).await;
+    state.pool.close().await;
     Ok(())
 }
+
+/// 信号触发后等待 HTTP/WS 连接退出的最长时间。
+const WS_CLOSE_WAIT: Duration = Duration::from_secs(3);
+/// 等待通道 worker 排空队列并完成在途发送的最长时间。
+const CHANNEL_DRAIN: Duration = Duration::from_secs(5);
 
 /// 构造完整 HTTP 路由；WebUI 关闭时不会挂载任何 `/ui` 或 `/static` 路由。
 pub fn app(state: AppState) -> Router {

@@ -155,13 +155,11 @@ sudo chmod 0440 /run/secrets/rust-im-gateway.env
 
 也可以用 sops-nix、agenix 等工具在 activation 阶段生成；不要用 `configFile` 或 `settings` 保存密钥。`IM_GATEWAY_DATABASE_URL` 等环境变量若在 `environmentFile` 中覆盖了数据库路径，用 CLI 时也要加载同一个文件。
 
-模块安装的配置路径固定为 `/etc/rust-im-gateway.toml`，并把网关二进制加入系统 PATH。用服务用户身份管理 token，避免 root 创建属于 root 的 SQLite WAL 文件：
+模块安装的配置路径固定为 `/etc/rust-im-gateway.toml`，并把网关二进制和 `im-gateway-cli` 包装器加入系统 PATH。包装器固定模块配置路径，避免管理命令用错数据库；用服务用户身份管理 token，避免 root 创建属于 root 的 SQLite WAL 文件：
 
 ```sh
-sudo -u rust-im-gateway /run/current-system/sw/bin/im-gateway \
-  --config /etc/rust-im-gateway.toml client-token create --name rewards-monitor
-sudo -u rust-im-gateway /run/current-system/sw/bin/im-gateway \
-  --config /etc/rust-im-gateway.toml client-token list
+sudo -u rust-im-gateway im-gateway-cli client-token create --name rewards-monitor
+sudo -u rust-im-gateway im-gateway-cli client-token list
 ```
 
 服务管理：
@@ -172,7 +170,7 @@ journalctl -u rust-im-gateway -f
 systemctl restart rust-im-gateway
 ```
 
-首次启动的 bootstrap client token、未配置管理员密码时的一次性 WebUI 密码都写入 journal。默认只监听 `127.0.0.1:7080`；如果改监听 `0.0.0.0`，需要同时配置 `networking.firewall.allowedTCPPorts = [ 7080 ]`，并自行在前面放 TLS 反向代理。模块不创建通道凭据、TLS 证书或反向代理。
+首次启动生成的 bootstrap client token 写入 `dataDir` 下 0600 的 `bootstrap-client-token` 文件，日志只记录路径；未配置管理员密码时的一次性 WebUI 密码写入 journal。默认只监听 `127.0.0.1:7080`；如果改监听 `0.0.0.0`，需要同时配置 `networking.firewall.allowedTCPPorts = [ 7080 ]`，并自行在前面放 TLS 反向代理。模块不创建通道凭据、TLS 证书或反向代理。
 
 默认 `settings.channels` 为空时，网关会使用应用内建的 `mock/mock-bot` 通道；生产环境应显式配置真实通道。早期开发基线不提供历史数据库兼容迁移；0002 迁移只新增索引，可直接升级。遇到破坏性 schema 变化时仍需停止服务、备份后重建数据库。备份时同时保留 `im-gateway.db` 和 `master.key`，master key 丢失后已入队任务无法解密。
 

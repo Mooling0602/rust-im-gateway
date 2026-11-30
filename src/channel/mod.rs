@@ -7,11 +7,14 @@ use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures_util::FutureExt;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
     config::{ChannelConfig, valid_account, valid_platform},
-    state::{AppState, ChannelCommand, ChannelHandle, ChannelState, GatewayEvent, RouteKey},
+    state::{
+        AppState, ChannelCommand, ChannelHandle, ChannelState, GatewayEvent, RouteKey,
+        wait_for_shutdown,
+    },
     timeutil::now_ms,
 };
 
@@ -42,7 +45,10 @@ pub fn build_adapter(config: &ChannelConfig) -> Result<Arc<dyn ChannelAdapter>> 
 }
 
 /// 启动配置中的全部通道；禁用通道只注册状态，不启动 worker。
-pub async fn start_all(state: &AppState) -> Result<()> {
+///
+/// 返回每个通道 supervisor 的任务句柄，供停机时有界排空。
+pub async fn start_all(state: &AppState) -> Result<Vec<JoinHandle<()>>> {
+    let mut supervisors = Vec::new();
     for channel in &state.config.channels {
         if !valid_platform(&channel.platform) || !valid_account(&channel.account) {
             bail!(
@@ -74,7 +80,7 @@ pub async fn start_all(state: &AppState) -> Result<()> {
                 bail!("duplicate channel route {}/{}", key.platform, key.account);
             }
             drop(channels);
-            spawn_supervisor(state.clone(), adapter, key, rx);
+            supervisors.push(spawn_supervisor(state.clone(), adapter, key, rx));
         } else {
             let handle = ChannelHandle {
                 platform: channel.platform.clone(),
@@ -91,7 +97,7 @@ pub async fn start_all(state: &AppState) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(supervisors)
 }
 
 /// 监督一个通道 worker；worker 退出或 panic 后标记 ERROR、退避并重建队列。
@@ -100,7 +106,7 @@ fn spawn_supervisor(
     adapter: Arc<dyn ChannelAdapter>,
     key: RouteKey,
     initial_rx: mpsc::Receiver<ChannelCommand>,
-) {
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut rx = initial_rx;
         let mut backoff = Duration::from_secs(1);
@@ -121,8 +127,20 @@ fn spawn_supervisor(
                     "channel worker panicked"
                 ),
             }
+            // 进程关闭导致的退出是预期行为：不记错误，也不再重建队列。
+            if state.is_shutting_down() {
+                tracing::info!(
+                    platform = %key.platform,
+                    account = %key.account,
+                    "channel stopped for shutdown"
+                );
+                return;
+            }
             mark_channel_error(&state, &key).await;
-            tokio::time::sleep(backoff).await;
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = wait_for_shutdown(state.shutdown_receiver()) => return,
+            }
             backoff = (backoff * 2).min(Duration::from_secs(30));
 
             let (tx, new_rx) = mpsc::channel(256);
@@ -137,7 +155,7 @@ fn spawn_supervisor(
             drop(channels);
             rx = new_rx;
         }
-    });
+    })
 }
 
 /// 把通道标记为 ERROR 并关闭旧队列，dispatcher 会保持任务在 QUEUED。
@@ -155,14 +173,21 @@ async fn run_worker(
     key: RouteKey,
     mut rx: mpsc::Receiver<ChannelCommand>,
 ) {
-    while let Some(ChannelCommand::Send {
-        job_id,
-        client_token_id,
-        dispatch_token,
-        target,
-        payload,
-    }) = rx.recv().await
-    {
+    loop {
+        let ChannelCommand::Send {
+            job_id,
+            client_token_id,
+            dispatch_token,
+            target,
+            payload,
+        } = tokio::select! {
+            command = rx.recv() => match command {
+                Some(command) => command,
+                None => break,
+            },
+            // 关闭后不再取新命令；正在进行的发送会在本轮循环里自然完成。
+            _ = wait_for_shutdown(state.shutdown_receiver()) => break,
+        };
         // 命令可能在串行队列里等到超过 TTL；发送前必须确认本次领取仍有效。
         let claim: Option<(i64,)> = match sqlx::query_as(
             "SELECT expires_at FROM outbound_jobs \
@@ -237,6 +262,27 @@ async fn run_worker(
             }
             Err(err) => tracing::error!(job_id = %job_id, error = %err, "update job result failed"),
         }
+    }
+}
+
+/// 进程停机：停发新命令、排空队列，并等待各通道完成在途发送。
+///
+/// 等待有上界；超时后放弃，未回执的任务在下一次启动时被标记 FAILED，
+/// 由客户端用幂等键重发，避免一次卡死的上游把停机拖过 systemd 限时。
+pub async fn shutdown_all(state: &AppState, supervisors: Vec<JoinHandle<()>>, drain: Duration) {
+    state.begin_shutdown();
+    {
+        // 丢弃全部发送端：worker 排空队列后从 recv 收到 None 自然退出。
+        let mut channels = state.channels.write().await;
+        for handle in channels.values_mut() {
+            handle.tx = None;
+        }
+    }
+    if tokio::time::timeout(drain, futures_util::future::join_all(supervisors))
+        .await
+        .is_err()
+    {
+        tracing::warn!("channel drain timed out; remaining sends are abandoned");
     }
 }
 
@@ -358,6 +404,18 @@ mod tests {
             ..ChannelConfig::default()
         };
         assert!(build_adapter(&config).is_err());
+    }
+
+    #[test]
+    fn every_known_adapter_builds() {
+        // 名单与 build_adapter 的实现保持一致，避免 check 放过、server 才失败。
+        for name in crate::config::KNOWN_ADAPTERS {
+            let config = ChannelConfig {
+                adapter: (*name).to_owned(),
+                ..ChannelConfig::default()
+            };
+            build_adapter(&config).expect("known adapter must build");
+        }
     }
 
     struct PanicOnceAdapter {
@@ -564,6 +622,57 @@ mod tests {
         .expect("read job");
         assert_eq!((nonce_len, ciphertext_len), (0, 0));
         worker.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutdown_drains_the_in_flight_send() {
+        let state = test_state().await;
+        let key = RouteKey::new("mock", "test");
+        seed_claimed_job(&state.pool, "job-1", "token-1").await;
+        let (tx, rx) = mpsc::channel(8);
+        let adapter = Arc::new(ControlledAdapter {
+            calls: AtomicUsize::new(0),
+            first_started: Notify::new(),
+            release_first: Notify::new(),
+        });
+        let supervisor = spawn_supervisor(state.clone(), adapter.clone(), key.clone(), rx);
+        state.channels.write().await.insert(
+            key.clone(),
+            ChannelHandle {
+                platform: key.platform.clone(),
+                account: key.account.clone(),
+                display_name: "test".to_owned(),
+                state: ChannelState::Online,
+                tx: Some(tx.clone()),
+                connected_at: now_ms(),
+                last_seen_at: now_ms(),
+            },
+        );
+        tx.send(ChannelCommand::Send {
+            job_id: "job-1".to_owned(),
+            client_token_id: "token-1".to_owned(),
+            dispatch_token: "token-1".to_owned(),
+            target: "chat".to_owned(),
+            payload: b"in-flight".to_vec(),
+        })
+        .await
+        .expect("send command");
+        tokio::time::timeout(Duration::from_secs(2), adapter.first_started.notified())
+            .await
+            .expect("send did not start");
+
+        // 关闭时在途发送应当完成并回写结果，而不是被无声丢弃。
+        let drain_state = state.clone();
+        let drain = tokio::spawn(async move {
+            shutdown_all(&drain_state, vec![supervisor], Duration::from_secs(3)).await
+        });
+        adapter.release_first.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .expect("drain timed out")
+            .expect("drain task panicked");
+        wait_for_job_state(&state.pool, "job-1", "FAILED").await;
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
     }
 
     async fn wait_for_job_state(pool: &SqlitePool, job_id: &str, expected: &str) {

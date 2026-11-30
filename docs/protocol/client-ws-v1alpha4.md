@@ -18,7 +18,7 @@
 Authorization: Bearer <client_token>
 ```
 
-`client_token` 只用于客户端鉴权，不关联租户，也不决定使用哪个上游账号。网关首次启动时会生成一次性 bootstrap token 并打印到日志；生产环境应通过配置或数据库自行管理 token。
+`client_token` 只用于客户端鉴权，不关联租户，也不决定使用哪个上游账号。网关首次启动时会生成一次性 bootstrap token，写成数据目录下 0600 的 `bootstrap-client-token` 文件，日志只记录路径；生产环境应通过配置或数据库自行管理 token。
 
 成功升级后，网关立即发送：
 
@@ -264,6 +264,8 @@ Authorization: Bearer <client_token>
 
 除应用层 ping 外，网关每 `heartbeat_interval_ms`（默认 15000 毫秒）发送 WebSocket Ping 控制帧。客户端必须按要求回复 Pong；连续 45 秒没有收到任何入站帧时，网关以 `1001` 关闭连接。客户端的 WebSocket 库通常会自动回复 Ping，不需要业务代码处理。
 
+网关进程停机时会停止下发新任务，并以 `1001`（reason `server shutting down`）主动关闭全部客户端连接；客户端收到后应断开并按退避重连。停机前排队的任务不保证发送，客户端重连后可用 `message.status` 确认，仍处 `FAILED` 的任务用相同幂等键重发。
+
 ## 7. 错误码
 
 | 错误码 | 可重试 | 说明 |
@@ -290,5 +292,5 @@ Authorization: Bearer <client_token>
 
 | 版本 | 日期 | 变更 |
 | --- | --- | --- |
-| v1alpha4 | 2026-11-30 | 加入帧上限、心跳、inflight 限制、终态保留、幂等重开和 `session.resync`；明确吊销后关闭连接 |
+| v1alpha4 | 2026-11-30 | 加入帧上限、心跳、inflight 限制、终态保留、幂等重开和 `session.resync`；明确吊销后关闭连接与网关停机以 1001 关闭 |
 | v1alpha3 | 2026-11-29 | 新基线：去掉账号、租户、节点；客户端按 platform/account 选择网关配置的通道 |
