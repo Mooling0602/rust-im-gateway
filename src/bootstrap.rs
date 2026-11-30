@@ -125,6 +125,10 @@ async fn seed_defaults(
     bootstrap_token: Option<&str>,
     db_path: Option<&Path>,
 ) -> Result<()> {
+    // 先收尾上次中断的初始化：临时文件只有与库中 bootstrap 行哈希匹配才转正。
+    if let Some(db_path) = db_path {
+        finalize_bootstrap_token_file(pool, &bootstrap_token_path(db_path)).await?;
+    }
     let token_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_tokens")
         .fetch_one(pool)
         .await?;
@@ -136,28 +140,35 @@ async fn seed_defaults(
         };
         let token_id = Uuid::now_v7().to_string();
         let now = crate::timeutil::now_ms();
-        if !generated {
+        // 两阶段落盘只在生成凭据时需要；入库对每个分支都必须执行。
+        let token_file: Option<(PathBuf, PathBuf)> = if !generated {
             tracing::info!(token_id = %token_id, "seeded bootstrap client token from configuration");
+            None
         } else if let Some(db_path) = db_path {
             let path = bootstrap_token_path(db_path);
-            // 库里没有任何 token：已存在的文件只能是上次写盘后入库失败的残留，
-            // 删除后重新生成；库非空时不会进入这个分支。
+            // 同名旧文件可能是重建前的旧库唯一凭据，来源不明时保留并报出路径，
+            // 由用户确认后手动删除；不能因为表是空的就替用户做这个决定。
             if path.exists() {
-                fs::remove_file(&path)
-                    .with_context(|| format!("remove stale {}", path.display()))?;
+                bail!(
+                    "bootstrap token file {} already exists; it may belong to the previous database, delete it manually after checking",
+                    path.display()
+                );
             }
-            write_secret_file(&path, &token)?;
-            tracing::warn!(
-                path = %path.display(),
-                token_id = %token_id,
-                "generated bootstrap client token; saved with 0600 permissions"
-            );
+            let temp = bootstrap_token_temp_path(&path);
+            // 临时文件只存在于"写盘后、入库前"的窗口，属于本次未完成的初始化。
+            if temp.exists() {
+                fs::remove_file(&temp)
+                    .with_context(|| format!("remove stale {}", temp.display()))?;
+            }
+            write_secret_file(&temp, &token)?;
+            Some((temp, path))
         } else {
             tracing::warn!(
                 token_id = %token_id,
                 "generated bootstrap client token for an in-memory database; it is not persisted"
             );
-        }
+            None
+        };
         sqlx::query(
             "INSERT INTO client_tokens (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)",
         )
@@ -167,8 +178,55 @@ async fn seed_defaults(
         .bind(now)
         .execute(pool)
         .await?;
+        if let Some((temp, path)) = token_file {
+            fs::rename(&temp, &path).with_context(|| format!("finalize {}", path.display()))?;
+            tracing::warn!(
+                path = %path.display(),
+                token_id = %token_id,
+                "generated bootstrap client token; saved with 0600 permissions"
+            );
+        }
     }
 
+    Ok(())
+}
+
+/// 收尾上次中断的初始化：`.new` 临时文件与库中 bootstrap 行哈希匹配才转正。
+///
+/// 库非空且正式文件已存在时，临时文件是多余副本，直接清理；哈希不匹配的
+/// 临时文件来源不明，保留并报出路径。
+async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result<()> {
+    let temp = bootstrap_token_temp_path(path);
+    if !temp.exists() {
+        return Ok(());
+    }
+    if path.exists() {
+        fs::remove_file(&temp).with_context(|| format!("remove stale {}", temp.display()))?;
+        return Ok(());
+    }
+    let Some((row_hash,)): Option<(String,)> = sqlx::query_as(
+        "SELECT token_hash FROM client_tokens WHERE name = 'bootstrap' \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    else {
+        // 库还没有 token：交给本轮重建逻辑处理。
+        return Ok(());
+    };
+    let content = fs::read_to_string(&temp).with_context(|| format!("read {}", temp.display()))?;
+    if sha256_hex(content.trim_end_matches(['\r', '\n'])) == row_hash {
+        fs::rename(&temp, path).with_context(|| format!("finalize {}", path.display()))?;
+        tracing::warn!(
+            path = %path.display(),
+            "completed bootstrap token file from an interrupted init"
+        );
+    } else {
+        tracing::warn!(
+            path = %temp.display(),
+            "unrecognized bootstrap token temp file; kept for manual review"
+        );
+    }
     Ok(())
 }
 
@@ -178,6 +236,13 @@ fn bootstrap_token_path(db_path: &Path) -> PathBuf {
     let mut name = db_path.file_name().unwrap_or_default().to_os_string();
     name.push(".bootstrap-token");
     db_path.with_file_name(name)
+}
+
+/// 两阶段落盘的临时名：正式名加 `.new`，只在"写盘后、入库前"存在。
+fn bootstrap_token_temp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".new");
+    path.with_file_name(name)
 }
 
 /// 独占创建 0600 的凭据文件；绝不覆盖既有目标。
@@ -200,7 +265,7 @@ fn write_secret_file(path: &Path, value: &str) -> Result<()> {
     let mut file = match options.open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => bail!(
-            "bootstrap token file {} already exists; delete the stale file and restart",
+            "bootstrap token file {} already exists; it may belong to the previous database, delete it manually after checking",
             path.display()
         ),
         Err(err) => return Err(err).with_context(|| format!("create {}", path.display())),

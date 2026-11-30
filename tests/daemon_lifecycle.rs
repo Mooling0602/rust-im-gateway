@@ -67,6 +67,9 @@ async fn upgrading_from_0003_marks_old_dispatch_as_unknown() -> Result<()> {
     sqlx::raw_sql(include_str!("../migrations/0004_dispatch_send_started.sql"))
         .execute(&pool)
         .await?;
+    sqlx::raw_sql(include_str!("../migrations/0005_backfill_send_started.sql"))
+        .execute(&pool)
+        .await?;
 
     // 升级必须把旧在途任务保守标为"结果未知"，启动恢复按 FAILED 处理，
     // 绝不能当成未发送回队自动重发。
@@ -82,26 +85,89 @@ async fn upgrading_from_0003_marks_old_dispatch_as_unknown() -> Result<()> {
 }
 
 #[tokio::test]
-async fn bootstrap_token_file_recovers_after_incomplete_init() -> Result<()> {
+async fn unclaimed_bootstrap_token_file_blocks_startup() -> Result<()> {
     let dir = temp_dir();
     let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
     {
         let state = bootstrap::init(config.clone()).await?;
+        assert!(token_path.exists(), "bootstrap token file must be created");
         state.pool.close().await;
     }
-    // 模拟"凭据文件已写、入库未完成"：清空 token 表但保留凭据文件。
+    // 同名库被移走重建：空表不能证明旁边的凭据文件属于本次初始化。
     let pool = bootstrap::open_database(&config).await?;
     sqlx::query("DELETE FROM client_tokens")
         .execute(&pool)
         .await?;
     pool.close().await;
 
-    // 再次启动：残留文件按未完成初始化自动重建，而不是永久失败。
+    // 来源不明的文件必须保留并报出路径，不能被静默删除或覆盖。
+    let err = match bootstrap::init(config).await {
+        Ok(_) => bail!("unclaimed file must block startup"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("delete it manually"),
+        "unexpected error: {err:#}"
+    );
+    assert!(token_path.exists(), "unclaimed file must be kept");
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_bootstrap_temp_file_recovers() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
+    let temp_path = dir.join("lifecycle.db.bootstrap-token.new");
+    {
+        let state = bootstrap::init(config.clone()).await?;
+        state.pool.close().await;
+    }
+    // 模拟"临时文件已写、入库未完成"：正式文件与 token 表都不存在，只留 .new。
+    let pool = bootstrap::open_database(&config).await?;
+    fs::remove_file(&token_path)?;
+    sqlx::query("DELETE FROM client_tokens")
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    fs::write(&temp_path, "stale-from-aborted-init")?;
+
+    // 临时文件属于本库未完成的初始化，启动时清理并重新生成。
     let state = bootstrap::init(config).await?;
     let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_tokens")
         .fetch_one(&state.pool)
         .await?;
     assert_eq!(tokens, 1);
+    assert!(token_path.exists(), "final file must be recreated");
+    assert!(!temp_path.exists(), "stale temp file must be removed");
+    state.pool.close().await;
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_bootstrap_temp_file_is_promoted_by_hash() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
+    let temp_path = dir.join("lifecycle.db.bootstrap-token.new");
+    let content = {
+        let state = bootstrap::init(config.clone()).await?;
+        let content = fs::read_to_string(&token_path)?;
+        state.pool.close().await;
+        content
+    };
+    // 模拟"入库已完成、改名被中断"：正式文件缺失，.new 的哈希与库中行匹配。
+    fs::remove_file(&token_path)?;
+    fs::write(&temp_path, &content)?;
+
+    // 再次启动：哈希匹配的临时文件转正为正式凭据文件。
+    let state = bootstrap::init(config).await?;
+    assert!(token_path.exists(), "temp file must be promoted");
+    assert_eq!(fs::read_to_string(&token_path)?, content);
+    assert!(!temp_path.exists());
     state.pool.close().await;
     fs::remove_dir_all(&dir)?;
     Ok(())

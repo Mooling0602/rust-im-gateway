@@ -47,7 +47,13 @@ echo "checking configuration..."
 HTTP_ADDR="$("$BIN" --config "$CONFIG" check | awk -F'"' '/^http_addr/{print $2; exit}')"
 HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:7080}"
 
-# 从 /readyz 提取实例标识，用于确认应答者是本次启动的实例而不是旧进程。
+# 就绪探测依赖 curl；就绪判定绑定实例标识，重启前先记下旧应答者。
+if command -v curl >/dev/null 2>&1; then
+    READY_URL="http://$HTTP_ADDR/readyz"
+else
+    READY_URL=""
+    echo "warning: curl not found; readiness falls back to unit state only" >&2
+fi
 instance_id() {
     curl -fsS --max-time 2 "http://$HTTP_ADDR/readyz" 2>/dev/null \
         | grep -o '"instance_id":"[^"]*"' | head -1 | cut -d'"' -f4
@@ -86,13 +92,7 @@ systemctl --user enable im-gateway
 systemctl --user restart im-gateway
 
 # 就绪判定绑定本次启动的实例：unit 必须 active 且主进程 PID 保持稳定，
-# 排除旧实例占着端口、新 unit 反复崩溃重启仍探测到 200 的情况。
-if command -v curl >/dev/null 2>&1; then
-    READY_URL="http://$HTTP_ADDR/readyz"
-else
-    READY_URL=""
-    echo "warning: curl not found; readiness falls back to unit state only" >&2
-fi
+# /readyz 应答者的实例标识必须变化，排除旧实例占着端口仍探测到 200 的情况。
 deadline=$((SECONDS + READY_TIMEOUT))
 prev_pid=""
 ready=0

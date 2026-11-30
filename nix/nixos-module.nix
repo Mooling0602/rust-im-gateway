@@ -174,16 +174,17 @@ in {
     };
 
     # 安装二进制与管理入口；包装器固定模块配置与 dataDir 工作目录，
-    # 相对数据库路径和服务解析到同一处；配置了 environmentFile 时自动加载，
-    # 让管理命令与 daemon 读到同一个 IM_GATEWAY_DATABASE_URL。
+    # 相对数据库路径和服务解析到同一处；配置了 environmentFile 时按
+    # systemd 的字面量语义逐行导出，读取失败直接退出，避免退回默认库。
     environment.systemPackages = [
       cfg.package
       (pkgs.writeShellScriptBin "im-gateway-cli" ''
         cd ${dataDir} || exit 1
         ${lib.optionalString (cfg.environmentFile != null) ''
-          set -a
-          . ${cfg.environmentFile}
-          set +a
+          while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in ""|\#*) continue ;; esac
+            export "$line" || exit 1
+          done < ${cfg.environmentFile} || exit 1
         ''}
         exec ${cfg.package}/bin/im-gateway --config /etc/rust-im-gateway.toml "$@"
       '')

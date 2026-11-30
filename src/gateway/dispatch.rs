@@ -407,18 +407,39 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
                     Some("dispatch timeout"),
                 );
             }
-        } else {
-            // 已开始发送的任务即使到了尝试上限也不走"超时重试"，防止重发。
-            let error = if send_started > 0 {
-                "delivery timed out after send started; resend with the same idempotency key"
-                    .to_owned()
-            } else {
-                format!("dispatch timeout after {attempts} attempts")
-            };
+        } else if send_started > 0 {
+            // 已开始发送：结果未知，迟到的成功回执也不能落库，标记 FAILED
+            // 提示幂等重发；WHERE 复核标记，避免覆盖刚落笔的发送起点。
+            let error =
+                "delivery timed out after send started; resend with the same idempotency key";
             let result = sqlx::query(
                 "UPDATE outbound_jobs SET state = 'FAILED', updated_at = ?, last_error = ?, \
                  payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
-                 WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
+                 WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ? \
+                   AND send_started_at > 0",
+            )
+            .bind(now)
+            .bind(error)
+            .bind(Vec::<u8>::new())
+            .bind(Vec::<u8>::new())
+            .bind(&job_id)
+            .bind(attempts)
+            .bind(&dispatch_token)
+            .execute(&state.pool)
+            .await?;
+            if result.rows_affected() == 1 {
+                tracing::warn!(job_id = %job_id, "dispatch timed out, job failed");
+                broadcast(state, &client_token_id, &job_id, "FAILED", Some(error));
+            }
+        } else {
+            // 未开始发送且到了尝试上限：普通超时失败；WHERE 复核发送标记，
+            // worker 在扫描间隙标记并发送时，这条更新必须让位。
+            let error = format!("dispatch timeout after {attempts} attempts");
+            let result = sqlx::query(
+                "UPDATE outbound_jobs SET state = 'FAILED', updated_at = ?, last_error = ?, \
+                 payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+                 WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ? \
+                   AND send_started_at = 0",
             )
             .bind(now)
             .bind(&error)
@@ -585,17 +606,22 @@ mod tests {
         .execute(&state.pool)
         .await?;
         let now = now_ms();
-        for (job_id, started) in [("job-started", 1), ("job-unstarted", 0)] {
+        for (job_id, started, attempts) in [
+            ("job-started", 1, 1),
+            ("job-unstarted", 0, 1),
+            ("job-max-unstarted", 0, MAX_ATTEMPTS),
+        ] {
             sqlx::query(
                 "INSERT INTO outbound_jobs \
                  (id, client_token_id, platform, account, idempotency_key, target, \
                   payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
                   created_at, updated_at, expires_at, dispatch_token, send_started_at) \
-                 VALUES (?, ?, 'mock', 'a', ?, 'chat', x'', x'', 'DISPATCHED', 1, 0, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, 'mock', 'a', ?, 'chat', x'', x'', 'DISPATCHED', ?, 0, ?, ?, ?, ?, ?)",
             )
             .bind(job_id)
             .bind(&token_id)
             .bind(job_id)
+            .bind(attempts)
             .bind(now - 60_000)
             .bind(now - 60_000)
             .bind(now + 60_000)
@@ -624,6 +650,15 @@ mod tests {
         assert_eq!(job_state, "QUEUED");
         assert_eq!(attempts, 1);
         assert_eq!(dispatch_token, "");
+
+        // 未发送且到了尝试上限：普通超时失败，WHERE 复核发送标记。
+        let (job_state, error): (String, String) = sqlx::query_as(
+            "SELECT state, last_error FROM outbound_jobs WHERE id = 'job-max-unstarted'",
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        assert_eq!(job_state, "FAILED");
+        assert!(error.contains("dispatch timeout after 3 attempts"));
         state.pool.close().await;
         Ok(())
     }
