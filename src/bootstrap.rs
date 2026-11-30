@@ -31,14 +31,29 @@ pub async fn init(config: Config) -> Result<AppState> {
         );
     }
     let db_path = sqlite_file_path(&config.database.url);
+    let db_uuid = db_identity(&pool).await?;
     seed_defaults(
         &pool,
         config.gateway.bootstrap_client_token.as_deref(),
         db_path.as_deref(),
+        &db_uuid,
     )
     .await?;
     let crypto = Crypto::load_or_create(&config.gateway)?;
     Ok(AppState::new(config, pool, crypto))
+}
+
+/// 读取数据库身份；迁移 0006 保证每个库创建时写入一次。
+///
+/// 凭据临时文件携带这个身份，收尾时用它证明文件属于本库而不是被重建前的
+/// 旧库；没有它就无法区分"本库中断的初始化"和"旧库的遗留明文"。
+async fn db_identity(pool: &SqlitePool) -> Result<String> {
+    sqlx::query_scalar("SELECT value FROM db_meta WHERE key = 'db_uuid'")
+        .fetch_one(pool)
+        .await
+        .with_context(|| {
+            "database identity is missing from db_meta; run migrate and restart".to_owned()
+        })
 }
 
 /// 为管理命令打开数据库；按配置决定是否自动迁移，不写默认数据。
@@ -124,10 +139,11 @@ async fn seed_defaults(
     pool: &SqlitePool,
     bootstrap_token: Option<&str>,
     db_path: Option<&Path>,
+    db_uuid: &str,
 ) -> Result<()> {
-    // 先收尾上次中断的初始化：临时文件只有与库中 bootstrap 行哈希匹配才转正。
+    // 先收尾上次中断的初始化：临时文件必须通过身份与哈希校验才参与自动收尾。
     if let Some(db_path) = db_path {
-        finalize_bootstrap_token_file(pool, &bootstrap_token_path(db_path)).await?;
+        finalize_bootstrap_token_file(pool, &bootstrap_token_path(db_path), db_uuid).await?;
     }
     let token_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_tokens")
         .fetch_one(pool)
@@ -157,7 +173,7 @@ async fn seed_defaults(
             let temp = bootstrap_token_temp_path(&path);
             // 走到这里说明收尾阶段已确认不存在来源不明的文件：带标记的遗留
             // 临时文件已被清理，这里独占创建，出现重名即报错而不是覆盖。
-            write_secret_file(&temp, &bootstrap_token_file_content(&token))?;
+            write_secret_file(&temp, &bootstrap_token_file_content(db_uuid, &token))?;
             Some((temp, path))
         } else {
             tracing::warn!(
@@ -195,7 +211,11 @@ async fn seed_defaults(
 /// 凭据的副本，清理临时文件；不同则各自可能都是某个库唯一的明文凭据，仅
 /// 凭当前库的哈希不足以裁决，两份都保留并报错，由用户确认后手动处理。
 /// 正式文件缺失时才按库中行哈希转正，转正前收紧为 0600。
-async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result<()> {
+async fn finalize_bootstrap_token_file(
+    pool: &SqlitePool,
+    path: &Path,
+    db_uuid: &str,
+) -> Result<()> {
     let temp = bootstrap_token_temp_path(path);
     if !temp.exists() {
         return Ok(());
@@ -237,57 +257,87 @@ async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result
     }
     let temp_content =
         fs::read_to_string(&temp).with_context(|| format!("read {}", temp.display()))?;
-    let Some(token) = strip_bootstrap_token_marker(&temp_content) else {
-        // 占用了本程序的临时文件名却不是本程序写入的内容，来源不明，
-        // 可能是别处唯一的明文凭据，保留并报错。
-        bail!(
-            "unrecognized bootstrap token temp file {}; resolve manually",
-            temp.display()
-        );
-    };
-    let Some((row_hash,)): Option<(String,)> = sqlx::query_as(
+    let row_hash: Option<String> = sqlx::query_scalar(
         "SELECT token_hash FROM client_tokens WHERE name = 'bootstrap' \
          ORDER BY created_at DESC LIMIT 1",
     )
     .fetch_optional(pool)
-    .await?
-    else {
-        // 库还没有 token：带标记的临时文件属于本库未完成的初始化，直接清理。
-        fs::remove_file(&temp).with_context(|| format!("remove stale {}", temp.display()))?;
-        return Ok(());
-    };
-    if sha256_hex(token) == row_hash {
-        // 恢复场景里临时文件可能带着备份的宽松权限，转正前统一收紧。
-        #[cfg(unix)]
-        restrict_permissions(&temp)?;
-        fs::rename(&temp, path).with_context(|| format!("finalize {}", path.display()))?;
-        tracing::warn!(
-            path = %path.display(),
-            "completed bootstrap token file from an interrupted init"
-        );
+    .await?;
+    if let Some((file_uuid, token)) = parse_bootstrap_token_file(&temp_content) {
+        // 标记只证明格式，数据库身份才能证明归属：身份不一致的文件可能属于
+        // 被移走或重建前的旧库，保留并报错。
+        if file_uuid != db_uuid {
+            bail!(
+                "bootstrap token temp file {} belongs to a different database; resolve manually",
+                temp.display()
+            );
+        }
+        match row_hash {
+            // 身份一致且库中行哈希匹配：本库未完成改名的初始化，收紧后转正。
+            Some(row_hash) if sha256_hex(token.as_str()) == row_hash => {
+                #[cfg(unix)]
+                restrict_permissions(&temp)?;
+                fs::rename(&temp, path).with_context(|| format!("finalize {}", path.display()))?;
+                tracing::warn!(
+                    path = %path.display(),
+                    "completed bootstrap token file from an interrupted init"
+                );
+            }
+            // 身份一致但哈希不匹配：保留待人工确认。
+            Some(_) => tracing::warn!(
+                path = %temp.display(),
+                "unrecognized bootstrap token temp file; kept for manual review"
+            ),
+            // 身份一致且库还没有 token：本库未完成的初始化，清理后重建。
+            None => {
+                fs::remove_file(&temp)
+                    .with_context(|| format!("remove stale {}", temp.display()))?;
+            }
+        }
         return Ok(());
     }
-    tracing::warn!(
-        path = %temp.display(),
-        "unrecognized bootstrap token temp file; kept for manual review"
-    );
+    // 旧版本（父版本）写入的临时文件只有明文：仅当哈希与库中行匹配才转正，
+    // 否则保留；没有对应行时无法证明归属，保留并报错。
+    let legacy_token = temp_content.trim_end_matches(['\r', '\n']);
+    match (&row_hash, legacy_token.is_empty()) {
+        (Some(row_hash), false) if sha256_hex(legacy_token) == *row_hash => {
+            #[cfg(unix)]
+            restrict_permissions(&temp)?;
+            fs::rename(&temp, path).with_context(|| format!("finalize {}", path.display()))?;
+            tracing::warn!(
+                path = %path.display(),
+                "completed legacy bootstrap token file from an interrupted init"
+            );
+        }
+        (None, _) => bail!(
+            "unrecognized bootstrap token temp file {}; resolve manually",
+            temp.display()
+        ),
+        _ => tracing::warn!(
+            path = %temp.display(),
+            "unrecognized bootstrap token temp file; kept for manual review"
+        ),
+    }
     Ok(())
 }
 
 /// bootstrap token 文件的标记行：证明文件由本程序写入，可参与自动收尾。
 const BOOTSTRAP_TOKEN_MARKER: &str = "rust-im-gateway bootstrap client token v1";
 
-/// 组装凭据文件内容：标记行 + 明文；读取方据此确认文件来源。
-fn bootstrap_token_file_content(token: &str) -> String {
-    format!("{BOOTSTRAP_TOKEN_MARKER}\n{token}\n")
+/// 组装凭据文件内容：标记行 + 数据库身份 + 明文；读取方据此确认来源与归属。
+fn bootstrap_token_file_content(db_uuid: &str, token: &str) -> String {
+    format!("{BOOTSTRAP_TOKEN_MARKER}\n{db_uuid}\n{token}\n")
 }
 
-/// 去掉标记行得到明文；不是本程序格式的内容返回 `None`。
-fn strip_bootstrap_token_marker(content: &str) -> Option<&str> {
-    content
+/// 解析凭据临时文件：返回 (数据库身份, 明文)；不是本程序格式返回 `None`。
+fn parse_bootstrap_token_file(content: &str) -> Option<(String, String)> {
+    let rest = content
         .strip_prefix(BOOTSTRAP_TOKEN_MARKER)?
-        .strip_prefix('\n')
-        .map(|token| token.trim_end_matches(['\r', '\n']))
+        .strip_prefix('\n')?;
+    let mut lines = rest.splitn(2, '\n');
+    let db_uuid = lines.next()?.trim();
+    let token = lines.next()?.trim_end_matches(['\r', '\n']);
+    Some((db_uuid.to_owned(), token.to_owned()))
 }
 
 /// 把文件权限收紧到 0600；失败时让调用方保留现场并报错。

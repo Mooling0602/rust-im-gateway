@@ -170,7 +170,7 @@ journalctl -u rust-im-gateway -f
 systemctl restart rust-im-gateway
 ```
 
-首次启动生成的 bootstrap client token 写入 `dataDir` 下 0600 的 `im-gateway.db.bootstrap-token` 文件（按数据库命名；文件首行是来源标记，第二行才是令牌），日志只记录路径；未配置管理员密码时的一次性 WebUI 密码写入 journal。默认只监听 `127.0.0.1:7080`；如果改监听 `0.0.0.0`，需要同时配置 `networking.firewall.allowedTCPPorts = [ 7080 ]`，并自行在前面放 TLS 反向代理。模块不创建通道凭据、TLS 证书或反向代理。
+首次启动生成的 bootstrap client token 写入 `dataDir` 下 0600 的 `im-gateway.db.bootstrap-token` 文件（按数据库命名；首行是来源标记，第二行是数据库身份，第三行才是令牌），日志只记录路径；未配置管理员密码时的一次性 WebUI 密码写入 journal。默认只监听 `127.0.0.1:7080`；如果改监听 `0.0.0.0`，需要同时配置 `networking.firewall.allowedTCPPorts = [ 7080 ]`，并自行在前面放 TLS 反向代理。模块不创建通道凭据、TLS 证书或反向代理。
 
 默认 `settings.channels` 为空时，网关会使用应用内建的 `mock/mock-bot` 通道；生产环境应显式配置真实通道。早期开发基线不提供历史数据库兼容迁移；0002 迁移只新增索引，可直接升级。遇到破坏性 schema 变化时仍需停止服务、备份后重建数据库。备份时同时保留 `im-gateway.db` 和 `master.key`，master key 丢失后已入队任务无法解密。
 

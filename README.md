@@ -30,7 +30,7 @@ cp im-gateway.example.toml "$APP_DIR/im-gateway.toml"
 cargo run -- server
 ```
 
-首次启动会在全局目录创建 `im-gateway.db`、`master.key`，并把生成的一次性 bootstrap client token 写成数据库旁 0600 的 `im-gateway.db.bootstrap-token` 文件（日志只记录路径，不回显明文；文件首行是来源标记，第二行才是令牌）。打开 `http://127.0.0.1:7080/ui` 查看通道和任务；未配置管理员密码时也会打印一次性 WebUI 密码。
+首次启动会在全局目录创建 `im-gateway.db`、`master.key`，并把生成的一次性 bootstrap client token 写成数据库旁 0600 的 `im-gateway.db.bootstrap-token` 文件（日志只记录路径，不回显明文；首行是来源标记，第二行是数据库身份，第三行才是令牌）。打开 `http://127.0.0.1:7080/ui` 查看通道和任务；未配置管理员密码时也会打印一次性 WebUI 密码。
 
 示例配置内置两个 mock 通道 `mock/mock-a` 和 `mock/mock-b`。用任意语言的 WebSocket 客户端连接 `ws://127.0.0.1:7080/v1/connect`，在 `Authorization: Bearer <client_token>` 中带上 token，按[协议文档](docs/protocol/client-ws-v1alpha4.md)发送 `message.send`。
 

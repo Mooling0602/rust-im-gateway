@@ -127,8 +127,11 @@ async fn interrupted_bootstrap_temp_file_recovers() -> Result<()> {
         state.pool.close().await;
     }
     // 模拟"临时文件已写、入库未完成"：正式文件与 token 表都不存在，只留
-    // 带本程序标记的 .new；标记证明它属于本次未完成的初始化，可以自动清理。
+    // 带标记与本库身份的 .new；身份证明它属于本次未完成的初始化，可以清理。
     let pool = bootstrap::open_database(&config).await?;
+    let (db_uuid,): (String,) = sqlx::query_as("SELECT value FROM db_meta WHERE key = 'db_uuid'")
+        .fetch_one(&pool)
+        .await?;
     fs::remove_file(&token_path)?;
     sqlx::query("DELETE FROM client_tokens")
         .execute(&pool)
@@ -136,7 +139,7 @@ async fn interrupted_bootstrap_temp_file_recovers() -> Result<()> {
     pool.close().await;
     fs::write(
         &temp_path,
-        "rust-im-gateway bootstrap client token v1\naborted-token\n",
+        format!("rust-im-gateway bootstrap client token v1\n{db_uuid}\naborted-token\n"),
     )?;
 
     // 临时文件属于本库未完成的初始化，启动时清理并重新生成。
@@ -184,6 +187,95 @@ async fn foreign_temp_file_blocks_startup() -> Result<()> {
         fs::read_to_string(&temp_path)?,
         "plaintext-from-an-old-database"
     );
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn temp_file_from_another_database_blocks_startup() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
+    let temp_path = dir.join("lifecycle.db.bootstrap-token.new");
+    let old_uuid = {
+        let state = bootstrap::init(config.clone()).await?;
+        let (uuid,): (String,) = sqlx::query_as("SELECT value FROM db_meta WHERE key = 'db_uuid'")
+            .fetch_one(&state.pool)
+            .await?;
+        state.pool.close().await;
+        uuid
+    };
+    // 同路径重建数据库：旧库的正式凭据随旧库移走，新库身份不同。
+    fs::remove_file(&token_path)?;
+    for name in ["lifecycle.db", "lifecycle.db-wal", "lifecycle.db-shm"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    {
+        let state = bootstrap::init(config.clone()).await?;
+        state.pool.close().await;
+    }
+    let pool = bootstrap::open_database(&config).await?;
+    let (new_uuid,): (String,) = sqlx::query_as("SELECT value FROM db_meta WHERE key = 'db_uuid'")
+        .fetch_one(&pool)
+        .await?;
+    assert_ne!(
+        new_uuid, old_uuid,
+        "rebuilt database must get a new identity"
+    );
+    sqlx::query("DELETE FROM client_tokens")
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    fs::remove_file(&token_path)?;
+    fs::write(
+        &temp_path,
+        format!("rust-im-gateway bootstrap client token v1\n{old_uuid}\nsome-token\n"),
+    )?;
+
+    let err = match bootstrap::init(config).await {
+        Ok(_) => bail!("foreign-database temp file must block startup"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("different database"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        temp_path.exists(),
+        "foreign-database temp file must be kept"
+    );
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_temp_file_is_promoted_when_hash_matches() -> Result<()> {
+    let dir = temp_dir();
+    let config = file_config(&dir);
+    let token_path = dir.join("lifecycle.db.bootstrap-token");
+    let temp_path = dir.join("lifecycle.db.bootstrap-token.new");
+    let token = {
+        let state = bootstrap::init(config.clone()).await?;
+        let content = fs::read_to_string(&token_path)?;
+        state.pool.close().await;
+        // 父版本的临时文件只有明文：取正式文件第三行的令牌来构造。
+        content
+            .lines()
+            .nth(2)
+            .context("token line missing")?
+            .to_owned()
+    };
+    // 模拟父版本"入库已完成、改名被中断"：正式文件缺失，.new 只有明文。
+    fs::remove_file(&token_path)?;
+    fs::write(&temp_path, &token)?;
+
+    // 再次启动：哈希与库中行匹配的旧版临时文件收紧为 0600 后转正。
+    let state = bootstrap::init(config).await?;
+    assert!(token_path.exists(), "legacy temp file must be promoted");
+    assert!(!temp_path.exists());
+    let mode = fs::metadata(&token_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    state.pool.close().await;
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
