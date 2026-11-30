@@ -181,21 +181,59 @@ in {
       (pkgs.writeShellScriptBin "im-gateway-cli" ''
         cd ${dataDir} || exit 1
         ${lib.optionalString (cfg.environmentFile != null) ''
+          envfile=${cfg.environmentFile}
+          n=0
           while IFS= read -r line || [ -n "$line" ]; do
+            n=$((n + 1))
             case "$line" in ""|\#*) continue ;; esac
+            # 去掉行首空白；键必须是合法 shell 标识符。错误只报文件与行号，
+            # 不回显行内容，避免把密钥写进日志。
+            line=''${line#"''${line%%[![:space:]]*}"}
             case "$line" in
               *=*) ;;
-              *) echo "im-gateway-cli: invalid environment line: $line" >&2; exit 1 ;;
+              *)
+                echo "im-gateway-cli: $envfile:$n: invalid environment line" >&2
+                exit 1
+                ;;
             esac
             key=''${line%%=*}
-            value=''${line#*=}
-            # systemd 语义：去掉成对的外层引号，引号内不做任何展开。
-            case "$value" in
-              \"*\") value=''${value#\"}; value=''${value%\"} ;;
-              \'*\') value=''${value#\'}; value=''${value%\'} ;;
+            case "$key" in
+              *[!A-Za-z0-9_]*|""|[0-9]*)
+                echo "im-gateway-cli: $envfile:$n: invalid environment line" >&2
+                exit 1
+                ;;
             esac
-            export "$key=$value" || exit 1
-          done < ${cfg.environmentFile} || exit 1
+            value=''${line#*=}
+            value=''${value#"''${value%%[![:space:]]*}"}
+            value=''${value%"''${value##*[![:space:]]}"}
+            # systemd 语义的受限子集：值可整体加单/双引号，引号内是字面量；
+            # 部分引号、值内引号与反斜杠转义不受支持，遇到即拒绝。
+            case "$value" in
+              \"*\")
+                value=''${value#\"}
+                value=''${value%\"}
+                case "$value" in *\"*|*\\*)
+                  echo "im-gateway-cli: $envfile:$n: unsupported environment line format" >&2
+                  exit 1
+                  ;;
+                esac
+                ;;
+              \'*\')
+                value=''${value#\'}
+                value=''${value%\'}
+                case "$value" in *\'*)
+                  echo "im-gateway-cli: $envfile:$n: unsupported environment line format" >&2
+                  exit 1
+                  ;;
+                esac
+                ;;
+              *\"*|*\'*|*\\*)
+                echo "im-gateway-cli: $envfile:$n: unsupported environment line format" >&2
+                exit 1
+                ;;
+            esac
+            export "$key=$value" 2>/dev/null || exit 1
+          done < "$envfile" || exit 1
         ''}
         exec ${cfg.package}/bin/im-gateway --config /etc/rust-im-gateway.toml "$@"
       '')

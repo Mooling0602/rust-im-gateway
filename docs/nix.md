@@ -155,7 +155,7 @@ sudo chmod 0440 /run/secrets/rust-im-gateway.env
 
 也可以用 sops-nix、agenix 等工具在 activation 阶段生成；不要用 `configFile` 或 `settings` 保存密钥。`IM_GATEWAY_DATABASE_URL` 等环境变量若在 `environmentFile` 中覆盖了数据库路径，用 CLI 时也要加载同一个文件。
 
-模块安装的配置路径固定为 `/etc/rust-im-gateway.toml`，并把网关二进制和 `im-gateway-cli` 包装器加入系统 PATH。包装器固定模块配置路径并切换到 `dataDir` 工作目录（切换失败即退出），相对数据库路径与服务解析到同一处；配置了 `environmentFile` 时包装器按 systemd 语义逐行解析：跳过空行与 `#` 注释行，按第一个 `=` 拆分后去掉成对的外层单/双引号，引号内不做任何展开；没有 `=` 的行、无法导出的行或文件不可读时直接退出，管理命令与 daemon 读到同一个 `IM_GATEWAY_DATABASE_URL`。用服务用户身份管理 token，避免 root 创建属于 root 的 SQLite WAL 文件：
+模块安装的配置路径固定为 `/etc/rust-im-gateway.toml`，并把网关二进制和 `im-gateway-cli` 包装器加入系统 PATH。包装器固定模块配置路径并切换到 `dataDir` 工作目录（切换失败即退出），相对数据库路径与服务解析到同一处；配置了 `environmentFile` 时包装器按 systemd 语义的受限子集逐行解析：跳过空行与 `#` 注释行，忽略键前与 `=` 后的空白，按第一个 `=` 拆分；值可整体加单/双引号（引号内是字面量，不做展开、不处理转义），值内其他位置的引号与反斜杠转义不受支持，遇到即拒绝；键必须是字母、数字与下划线组成且不以数字开头的 shell 标识符。无效行拒绝时只报告文件与行号，不回显行内容；任何错误都在执行管理命令前退出，管理命令与 daemon 读到同一个 `IM_GATEWAY_DATABASE_URL`。用服务用户身份管理 token，避免 root 创建属于 root 的 SQLite WAL 文件：
 
 ```sh
 sudo -u rust-im-gateway im-gateway-cli client-token create --name rewards-monitor

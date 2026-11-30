@@ -179,7 +179,7 @@ async fn completed_bootstrap_temp_file_is_promoted_by_hash() -> Result<()> {
 }
 
 #[tokio::test]
-async fn stale_final_file_is_replaced_by_matching_temp() -> Result<()> {
+async fn conflicting_token_files_block_startup() -> Result<()> {
     let dir = temp_dir();
     let config = file_config(&dir);
     let token_path = dir.join("lifecycle.db.bootstrap-token");
@@ -190,29 +190,29 @@ async fn stale_final_file_is_replaced_by_matching_temp() -> Result<()> {
         state.pool.close().await;
         content
     };
-    // 模拟"旧正式文件是过期备份、.new 是最新入库明文"：入库后改名失败，
-    // 旁边又留着旧备份。与库中行匹配的临时文件必须优先转正。
+    // 两份文件内容不同：可能各自都是某个库唯一的明文凭据，即使 .new 与当前
+    // 库哈希匹配也不能覆盖另一份，必须全部保留并报错，由用户裁决。
     fs::write(&token_path, "stale-backup")?;
     fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644))?;
     fs::write(&temp_path, &content)?;
     fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o644))?;
 
-    let state = bootstrap::init(config).await?;
-    assert_eq!(
-        fs::read_to_string(&token_path)?,
-        content,
-        "matching temp file must win over the stale final file"
+    let err = match bootstrap::init(config).await {
+        Ok(_) => bail!("conflicting token files must block startup"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err:#}").contains("different contents"),
+        "unexpected error: {err:#}"
     );
-    let mode = fs::metadata(&token_path)?.permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
-    assert!(!temp_path.exists());
-    state.pool.close().await;
+    assert_eq!(fs::read_to_string(&token_path)?, "stale-backup");
+    assert_eq!(fs::read_to_string(&temp_path)?, content);
     fs::remove_dir_all(&dir)?;
     Ok(())
 }
 
 #[tokio::test]
-async fn unmatched_temp_file_is_removed_when_final_exists() -> Result<()> {
+async fn duplicate_temp_file_is_removed_when_contents_match() -> Result<()> {
     let dir = temp_dir();
     let config = file_config(&dir);
     let token_path = dir.join("lifecycle.db.bootstrap-token");
@@ -223,8 +223,9 @@ async fn unmatched_temp_file_is_removed_when_final_exists() -> Result<()> {
         state.pool.close().await;
         content
     };
-    // 临时文件与库中行不匹配且正式文件存在：只是多余副本，清理且不动正式文件。
-    fs::write(&temp_path, "unrelated-junk")?;
+    // 两份文件内容相同：.new 只是同一凭据的副本，清理它且不动正式文件。
+    fs::write(&temp_path, &content)?;
+    fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o644))?;
     let state = bootstrap::init(config).await?;
     assert_eq!(fs::read_to_string(&token_path)?, content);
     assert!(!temp_path.exists());

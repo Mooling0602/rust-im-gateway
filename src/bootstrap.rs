@@ -193,19 +193,36 @@ async fn seed_defaults(
 
 /// 收尾上次中断的初始化：`.new` 临时文件只有通过校验才转正。
 ///
-/// 与库中 bootstrap 行哈希匹配时，收紧为 0600 后改名转正——即使正式名已有
-/// 旧文件：它可能是旧备份，最新入库的明文以临时文件为准。哈希不匹配时，
-/// 正式文件存在则把临时文件当多余副本清理，否则保留并报出路径。
+/// 两份文件都在时先比较内容：相同则是同一凭据的副本，清理临时文件；不同
+/// 则各自可能都是某个库唯一的明文凭据，仅凭当前库的哈希不足以裁决，两份
+/// 都保留并报错，由用户确认后手动处理。正式文件缺失时才按库中行哈希转正，
+/// 转正前收紧为 0600。
 async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result<()> {
     let temp = bootstrap_token_temp_path(path);
     if !temp.exists() {
         return Ok(());
     }
-    // 只接受普通文件：符号链接等特殊文件可能指向库外，转正前必须拒绝。
+    // 只接受普通文件：符号链接等特殊文件可能指向库外，处理前必须拒绝。
     let meta = fs::symlink_metadata(&temp).with_context(|| format!("stat {}", temp.display()))?;
     if !meta.is_file() {
         bail!(
             "bootstrap token temp file {} is not a regular file; refusing to promote it",
+            temp.display()
+        );
+    }
+    if path.exists() {
+        let final_content =
+            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let temp_content =
+            fs::read_to_string(&temp).with_context(|| format!("read {}", temp.display()))?;
+        if final_content == temp_content {
+            fs::remove_file(&temp)
+                .with_context(|| format!("remove duplicate {}", temp.display()))?;
+            return Ok(());
+        }
+        bail!(
+            "bootstrap token files {} and {} have different contents; resolve manually, one of them may be the only plaintext of the previous database",
+            path.display(),
             temp.display()
         );
     }
@@ -233,10 +250,6 @@ async fn finalize_bootstrap_token_file(pool: &SqlitePool, path: &Path) -> Result
             path = %path.display(),
             "completed bootstrap token file from an interrupted init"
         );
-        return Ok(());
-    }
-    if path.exists() {
-        fs::remove_file(&temp).with_context(|| format!("remove stale {}", temp.display()))?;
         return Ok(());
     }
     tracing::warn!(
