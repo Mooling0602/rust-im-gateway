@@ -10,6 +10,7 @@ pub mod hash;
 pub mod lock;
 pub mod server;
 pub mod state;
+pub mod status;
 pub mod telemetry;
 pub mod throttle;
 pub mod timeutil;

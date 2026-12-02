@@ -105,6 +105,10 @@ pub struct GatewayConfig {
     pub terminal_retention_secs: i64,
     pub dispatch_tick_ms: u64,
     pub max_inflight_per_client: usize,
+    /// 单个通道初始化的最长时间。
+    pub channel_init_timeout_ms: u64,
+    /// 单次上游发送的最长时间；超时按结果未知处理。
+    pub channel_send_timeout_ms: u64,
 }
 
 impl Default for GatewayConfig {
@@ -118,6 +122,8 @@ impl Default for GatewayConfig {
             terminal_retention_secs: 300,
             dispatch_tick_ms: 250,
             max_inflight_per_client: 16,
+            channel_init_timeout_ms: 10_000,
+            channel_send_timeout_ms: 30_000,
         }
     }
 }
@@ -267,6 +273,14 @@ impl Config {
         if self.gateway.max_inflight_per_client == 0 {
             bail!("gateway.max_inflight_per_client must be at least 1");
         }
+        validate_channel_timeout(
+            "gateway.channel_init_timeout_ms",
+            self.gateway.channel_init_timeout_ms,
+        )?;
+        validate_channel_timeout(
+            "gateway.channel_send_timeout_ms",
+            self.gateway.channel_send_timeout_ms,
+        )?;
 
         let mut routes = std::collections::HashSet::new();
         for channel in &self.channels {
@@ -321,6 +335,14 @@ impl Config {
         }
         redacted
     }
+}
+
+/// 通道超时必须足够短以保持停机有界，同时允许真实网络完成握手。
+fn validate_channel_timeout(field: &str, value: u64) -> Result<()> {
+    if !(100..=300_000).contains(&value) {
+        bail!("{field} must be between 100 and 300000 milliseconds");
+    }
+    Ok(())
 }
 
 /// 只保留 TOML 错误的行列位置，避免错误消息回显含凭据的源行。
@@ -392,6 +414,8 @@ impl std::fmt::Debug for GatewayConfig {
             .field("terminal_retention_secs", &self.terminal_retention_secs)
             .field("dispatch_tick_ms", &self.dispatch_tick_ms)
             .field("max_inflight_per_client", &self.max_inflight_per_client)
+            .field("channel_init_timeout_ms", &self.channel_init_timeout_ms)
+            .field("channel_send_timeout_ms", &self.channel_send_timeout_ms)
             .finish()
     }
 }
@@ -498,6 +522,18 @@ mod tests {
         config.channels[0].adapter = "not-installed".to_owned();
         let err = config.validate().expect_err("unknown adapter must fail");
         assert!(format!("{err:#}").contains("known adapters"));
+    }
+
+    #[test]
+    fn channel_timeouts_are_bounded() {
+        let mut config = Config::default();
+        config.gateway.channel_init_timeout_ms = 99;
+        assert!(config.validate().is_err());
+        config.gateway.channel_init_timeout_ms = 100;
+        config.gateway.channel_send_timeout_ms = 300_001;
+        assert!(config.validate().is_err());
+        config.gateway.channel_send_timeout_ms = 300_000;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

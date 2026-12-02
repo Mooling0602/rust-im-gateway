@@ -14,6 +14,8 @@ use crate::{
 
 /// 单次下发等待通道回执的最长时间（毫秒）。
 const DISPATCH_TIMEOUT_MS: i64 = 30_000;
+/// 发送超时大于默认领取超时时，给 worker 回写结果留出的余量。
+const DISPATCH_TIMEOUT_GRACE_MS: i64 = 5_000;
 /// 单个任务最大下发尝试次数。
 const MAX_ATTEMPTS: i64 = 3;
 /// 每轮最多领取的任务数，避免单轮占用过久。
@@ -167,6 +169,13 @@ fn ensure_batch_progress(selected: usize, failed: usize) -> anyhow::Result<()> {
 fn retry_delay_ms(tick_ms: u64) -> i64 {
     let tick_ms = i64::try_from(tick_ms).unwrap_or(i64::MAX);
     RETRY_DELAY_MS.max(tick_ms.saturating_mul(2))
+}
+
+/// 领取超时必须覆盖单次发送超时，否则慢发送会被扫描器提前标为失败。
+fn dispatch_timeout_ms(state: &AppState) -> i64 {
+    let send_timeout_ms =
+        i64::try_from(state.config.gateway.channel_send_timeout_ms).unwrap_or(i64::MAX);
+    DISPATCH_TIMEOUT_MS.max(send_timeout_ms.saturating_add(DISPATCH_TIMEOUT_GRACE_MS))
 }
 
 /// 到期待下发的任务。
@@ -347,7 +356,7 @@ async fn fail_job(
 ) -> anyhow::Result<()> {
     let result = sqlx::query(
         "UPDATE outbound_jobs SET state = 'FAILED', last_error = ?, updated_at = ?, \
-         payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+         payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '', send_started_at = 0 \
          WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ?",
     )
     .bind(error)
@@ -368,7 +377,7 @@ async fn fail_job(
 }
 
 /// 处理 DISPATCHED 超时重试与超过 TTL 的任务。
-async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
+pub(crate) async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
     let now = now_ms();
 
     // 1. 下发超时：未开始发送的领取按次数回队或失败；已开始发送的结果未知，
@@ -377,7 +386,7 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
         "SELECT id, client_token_id, attempts, dispatch_token, send_started_at \
          FROM outbound_jobs WHERE state = 'DISPATCHED' AND updated_at <= ?",
     )
-    .bind(now - DISPATCH_TIMEOUT_MS)
+    .bind(now - dispatch_timeout_ms(state))
     .fetch_all(&state.pool)
     .await?;
     for (job_id, client_token_id, attempts, dispatch_token, send_started) in timed_out {
@@ -414,9 +423,9 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
                 "delivery timed out after send started; resend with the same idempotency key";
             let result = sqlx::query(
                 "UPDATE outbound_jobs SET state = 'FAILED', updated_at = ?, last_error = ?, \
-                 payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+                 payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '', send_started_at = 0 \
                  WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ? \
-                   AND send_started_at > 0",
+                    AND send_started_at > 0",
             )
             .bind(now)
             .bind(error)
@@ -437,9 +446,9 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
             let error = format!("dispatch timeout after {attempts} attempts");
             let result = sqlx::query(
                 "UPDATE outbound_jobs SET state = 'FAILED', updated_at = ?, last_error = ?, \
-                 payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
+                 payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '', send_started_at = 0 \
                  WHERE id = ? AND state = 'DISPATCHED' AND attempts = ? AND dispatch_token = ? \
-                   AND send_started_at = 0",
+                    AND send_started_at = 0",
             )
             .bind(now)
             .bind(&error)
@@ -457,10 +466,13 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
         }
     }
 
-    // 2. 超过 TTL 的任务标记 EXPIRED，不再下发。
+    // 2. 超过 TTL 的 QUEUED，以及尚未调用上游的 DISPATCHED，标记 EXPIRED。
+    //    已开始发送的 DISPATCHED 继续等待有界超时，不能提前清掉领取令牌：
+    //    否则客户端可用同一幂等键重开，而第一次请求仍可能被上游接受。
     let expired: Vec<(String, String)> = sqlx::query_as(
         "SELECT id, client_token_id FROM outbound_jobs \
-         WHERE expires_at <= ? AND state IN ('QUEUED', 'DISPATCHED')",
+         WHERE expires_at <= ? AND \
+         (state = 'QUEUED' OR (state = 'DISPATCHED' AND send_started_at = 0))",
     )
     .bind(now)
     .fetch_all(&state.pool)
@@ -468,8 +480,9 @@ async fn sweep_stale(state: &AppState) -> anyhow::Result<()> {
     for (job_id, client_token_id) in expired {
         let result = sqlx::query(
             "UPDATE outbound_jobs SET state = 'EXPIRED', updated_at = ?, last_error = ?, \
-             payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '' \
-             WHERE id = ? AND state IN ('QUEUED', 'DISPATCHED') AND expires_at <= ?",
+             payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '', send_started_at = 0 \
+             WHERE id = ? AND state IN ('QUEUED', 'DISPATCHED') AND expires_at <= ? \
+             AND (state = 'QUEUED' OR send_started_at = 0)",
         )
         .bind(now)
         .bind("expired before delivery")
@@ -532,11 +545,92 @@ pub(crate) fn broadcast(
     });
 }
 
+/// worker 确认上游接受或明确失败后落终态；dispatch_token 防止旧回执覆盖新领取。
+pub(crate) async fn finish_claimed_job(
+    state: &AppState,
+    job_id: &str,
+    client_token_id: &str,
+    dispatch_token: &str,
+    job_state: &str,
+    error: Option<&str>,
+) -> anyhow::Result<()> {
+    let updated = sqlx::query(
+        "UPDATE outbound_jobs SET state = ?, last_error = ?, updated_at = ?, \
+         payload_nonce = ?, payload_ciphertext = ?, dispatch_token = '', send_started_at = 0 \
+         WHERE id = ? AND state = 'DISPATCHED' AND dispatch_token = ?",
+    )
+    .bind(job_state)
+    .bind(error)
+    .bind(now_ms())
+    .bind(Vec::<u8>::new())
+    .bind(Vec::<u8>::new())
+    .bind(job_id)
+    .bind(dispatch_token)
+    .execute(&state.pool)
+    .await?;
+    if updated.rows_affected() == 1 {
+        broadcast(state, client_token_id, job_id, job_state, error);
+    } else {
+        tracing::debug!(job_id = %job_id, "channel result ignored; job moved on");
+    }
+    Ok(())
+}
+
+/// 可安全重试的发送结果回队；保留本次 attempt，避免无限重试。
+pub(crate) async fn retry_claimed_job(
+    state: &AppState,
+    job_id: &str,
+    client_token_id: &str,
+    attempt: i64,
+    dispatch_token: &str,
+    error: &str,
+    retry_after: Option<Duration>,
+) -> anyhow::Result<()> {
+    let now = now_ms();
+    if attempt >= MAX_ATTEMPTS {
+        let detail = format!("{error}; delivery failed after {attempt} attempts");
+        return finish_claimed_job(
+            state,
+            job_id,
+            client_token_id,
+            dispatch_token,
+            "FAILED",
+            Some(&detail),
+        )
+        .await;
+    }
+    let delay = retry_after
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or_else(|| retry_delay_ms(state.config.gateway.dispatch_tick_ms));
+    let next_attempt_at = now.saturating_add(delay);
+    let updated = sqlx::query(
+        "UPDATE outbound_jobs SET state = 'QUEUED', next_attempt_at = ?, updated_at = ?, \
+         last_error = ?, dispatch_token = '', send_started_at = 0 \
+         WHERE id = ? AND state = 'DISPATCHED' AND dispatch_token = ?",
+    )
+    .bind(next_attempt_at)
+    .bind(now)
+    .bind(error)
+    .bind(job_id)
+    .bind(dispatch_token)
+    .execute(&state.pool)
+    .await?;
+    if updated.rows_affected() == 1 {
+        tracing::warn!(job_id = %job_id, error, "channel send retry scheduled");
+        broadcast(state, client_token_id, job_id, "QUEUED", Some(error));
+    } else {
+        tracing::debug!(job_id = %job_id, "channel retry ignored; job moved on");
+    }
+    Ok(())
+}
+
 /// 启动时恢复上一进程遗留的在途任务，返回（FAILED 数，回队数）。
 ///
 /// 已交给上游（`send_started_at > 0`）的任务结果未知，不能安全地自动重试：
 /// 标记 FAILED 并提示客户端用相同幂等键重发，服务端复用原 job_id 原地重开。
 /// 仍停留在通道队列里、确定未发送的任务直接回 QUEUED 自动重试。
+/// 旧版本可能在失败后重开时留下 `QUEUED + send_started_at > 0`；QUEUED 没有
+/// 有效领取，启动时清除这类残留标记，避免它永远跳过 TTL 扫描。
 pub async fn recover_interrupted_jobs(pool: &sqlx::SqlitePool) -> anyhow::Result<(u64, u64)> {
     let now = now_ms();
     let failed = sqlx::query(
@@ -565,6 +659,16 @@ pub async fn recover_interrupted_jobs(pool: &sqlx::SqlitePool) -> anyhow::Result
     .execute(pool)
     .await?
     .rows_affected();
+    let normalized = sqlx::query(
+        "UPDATE outbound_jobs SET dispatch_token = '', send_started_at = 0 \
+         WHERE state = 'QUEUED' AND send_started_at > 0",
+    )
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if normalized > 0 {
+        tracing::warn!(normalized, "cleared legacy send markers from queued jobs");
+    }
     Ok((failed, requeued))
 }
 
@@ -584,6 +688,29 @@ mod tests {
     fn retry_delay_is_longer_than_a_slow_tick() {
         assert_eq!(retry_delay_ms(25), RETRY_DELAY_MS);
         assert!(retry_delay_ms(6_000) > 6_000);
+    }
+
+    #[tokio::test]
+    async fn dispatch_timeout_covers_a_longer_send_timeout() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        let mut config = Config::default();
+        config.gateway.channel_send_timeout_ms = 60_000;
+        let state = AppState::new(config, pool, Crypto::from_key([7u8; 32]));
+        assert_eq!(dispatch_timeout_ms(&state), 65_000);
+
+        let mut config = Config::default();
+        config.gateway.channel_send_timeout_ms = 20_000;
+        let state = AppState::new(config, state.pool.clone(), Crypto::from_key([7u8; 32]));
+        assert_eq!(dispatch_timeout_ms(&state), DISPATCH_TIMEOUT_MS);
+
+        let config = Config::default();
+        let state = AppState::new(config, state.pool.clone(), Crypto::from_key([7u8; 32]));
+        assert_eq!(dispatch_timeout_ms(&state), 35_000);
+        state.pool.close().await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -634,12 +761,14 @@ mod tests {
         sweep_stale(&state).await?;
 
         // 已开始发送：结果未知，不能自动重发，只能 FAILED 提示幂等重发。
-        let (job_state, error): (String, String) =
-            sqlx::query_as("SELECT state, last_error FROM outbound_jobs WHERE id = 'job-started'")
-                .fetch_one(&state.pool)
-                .await?;
+        let (job_state, error, send_started_at): (String, String, i64) = sqlx::query_as(
+            "SELECT state, last_error, send_started_at FROM outbound_jobs WHERE id = 'job-started'",
+        )
+        .fetch_one(&state.pool)
+        .await?;
         assert_eq!(job_state, "FAILED");
         assert!(error.contains("resend"), "hint missing: {error}");
+        assert_eq!(send_started_at, 0);
 
         // 确定未发送：回队并清掉本次领取。
         let (job_state, attempts, dispatch_token): (String, i64, String) = sqlx::query_as(
@@ -652,13 +781,191 @@ mod tests {
         assert_eq!(dispatch_token, "");
 
         // 未发送且到了尝试上限：普通超时失败，WHERE 复核发送标记。
-        let (job_state, error): (String, String) = sqlx::query_as(
-            "SELECT state, last_error FROM outbound_jobs WHERE id = 'job-max-unstarted'",
+        let (job_state, error, send_started_at): (String, String, i64) = sqlx::query_as(
+            "SELECT state, last_error, send_started_at FROM outbound_jobs WHERE id = 'job-max-unstarted'",
+        )
+            .fetch_one(&state.pool)
+            .await?;
+        assert_eq!(job_state, "FAILED");
+        assert!(error.contains("dispatch timeout after 3 attempts"));
+        assert_eq!(send_started_at, 0);
+        state.pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ttl_expiry_does_not_reopen_a_started_send() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!().run(&pool).await?;
+        let state = AppState::new(Config::default(), pool, Crypto::from_key([7u8; 32]));
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO client_tokens (id, name, token_hash, created_at) \
+             VALUES ('token-ttl', 'test', 'hash-ttl', ?)",
+        )
+        .bind(now)
+        .execute(&state.pool)
+        .await?;
+        for (job_id, started) in [("job-started-expired", 1), ("job-unstarted-expired", 0)] {
+            sqlx::query(
+                "INSERT INTO outbound_jobs \
+                 (id, client_token_id, platform, account, idempotency_key, target, \
+                  payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+                  created_at, updated_at, expires_at, dispatch_token, send_started_at) \
+                 VALUES (?, 'token-ttl', 'mock', 'a', ?, 'chat', x'aa', x'bb', \
+                         'DISPATCHED', 1, 0, ?, ?, ?, ?, ?)",
+            )
+            .bind(job_id)
+            .bind(job_id)
+            .bind(now - 10_000)
+            .bind(now - 1_000)
+            .bind(now - 1)
+            .bind(format!("token-{job_id}"))
+            .bind(started)
+            .execute(&state.pool)
+            .await?;
+        }
+
+        sweep_stale(&state).await?;
+
+        let (started_state, started_token, started_nonce, started_error): (
+            String,
+            String,
+            Vec<u8>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT state, dispatch_token, payload_nonce, last_error \
+             FROM outbound_jobs WHERE id = 'job-started-expired'",
         )
         .fetch_one(&state.pool)
         .await?;
-        assert_eq!(job_state, "FAILED");
-        assert!(error.contains("dispatch timeout after 3 attempts"));
+        assert_eq!(started_state, "DISPATCHED");
+        assert_eq!(started_token, "token-job-started-expired");
+        assert_eq!(started_nonce, vec![0xaa]);
+        assert!(started_error.is_empty());
+
+        let (unstarted_state, unstarted_token, unstarted_nonce): (String, String, Vec<u8>) =
+            sqlx::query_as(
+                "SELECT state, dispatch_token, payload_nonce \
+                 FROM outbound_jobs WHERE id = 'job-unstarted-expired'",
+            )
+            .fetch_one(&state.pool)
+            .await?;
+        assert_eq!(unstarted_state, "EXPIRED");
+        assert_eq!(unstarted_token, "");
+        assert!(unstarted_nonce.is_empty());
+        state.pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ttl_expiry_accepts_legacy_queued_markers_without_startup_recovery() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!().run(&pool).await?;
+        let state = AppState::new(Config::default(), pool, Crypto::from_key([7u8; 32]));
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO client_tokens (id, name, token_hash, created_at) \
+             VALUES ('token-legacy-queued', 'test', 'hash-legacy-queued', ?)",
+        )
+        .bind(now)
+        .execute(&state.pool)
+        .await?;
+        for (job_id, job_state) in [
+            ("legacy-queued-expired", "QUEUED"),
+            ("started-dispatched-expired", "DISPATCHED"),
+        ] {
+            sqlx::query(
+                "INSERT INTO outbound_jobs \
+                 (id, client_token_id, platform, account, idempotency_key, target, \
+                  payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+                  created_at, updated_at, expires_at, dispatch_token, send_started_at) \
+                 VALUES (?, 'token-legacy-queued', 'mock', 'a', ?, 'chat', x'aa', x'bb', \
+                         ?, 1, 0, ?, ?, ?, 'legacy-token', ?)",
+            )
+            .bind(job_id)
+            .bind(job_id)
+            .bind(job_state)
+            .bind(now - 10_000)
+            .bind(now - 1_000)
+            .bind(now - 1)
+            .bind(now - 1_000)
+            .execute(&state.pool)
+            .await?;
+        }
+
+        // 即使没有先执行启动恢复，旧 QUEUED 标记也不能阻止过期；真正在途的
+        // DISPATCHED 仍保持原状态，等待有界发送超时失败关闭。
+        sweep_stale(&state).await?;
+        let (queued_state, queued_token, queued_nonce): (String, String, Vec<u8>) = sqlx::query_as(
+            "SELECT state, dispatch_token, payload_nonce FROM outbound_jobs \
+             WHERE id = 'legacy-queued-expired'",
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        assert_eq!(queued_state, "EXPIRED");
+        assert_eq!(queued_token, "");
+        assert!(queued_nonce.is_empty());
+        let (dispatched_state, dispatched_token): (String, String) = sqlx::query_as(
+            "SELECT state, dispatch_token FROM outbound_jobs \
+             WHERE id = 'started-dispatched-expired'",
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        assert_eq!(dispatched_state, "DISPATCHED");
+        assert_eq!(dispatched_token, "legacy-token");
+        state.pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ttl_expiry_cannot_race_with_a_new_send_start() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!().run(&pool).await?;
+        let state = AppState::new(Config::default(), pool, Crypto::from_key([7u8; 32]));
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO client_tokens (id, name, token_hash, created_at) \
+             VALUES ('token-race', 'test', 'hash-race', ?)",
+        )
+        .bind(now)
+        .execute(&state.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO outbound_jobs \
+             (id, client_token_id, platform, account, idempotency_key, target, \
+              payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+              created_at, updated_at, expires_at, dispatch_token, send_started_at) \
+             VALUES ('job-race', 'token-race', 'mock', 'a', 'job-race', 'chat', x'aa', x'bb', \
+                     'DISPATCHED', 1, 0, ?, ?, ?, 'race-token', 0)",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(now - 1)
+        .execute(&state.pool)
+        .await?;
+
+        // 模拟 worker 刚在扫描间隙落下发送起点；过期 UPDATE 必须复核该标记。
+        sqlx::query("UPDATE outbound_jobs SET send_started_at = ? WHERE id = 'job-race'")
+            .bind(now)
+            .execute(&state.pool)
+            .await?;
+        sweep_stale(&state).await?;
+        let (job_state, token): (String, String) =
+            sqlx::query_as("SELECT state, dispatch_token FROM outbound_jobs WHERE id = 'job-race'")
+                .fetch_one(&state.pool)
+                .await?;
+        assert_eq!(job_state, "DISPATCHED");
+        assert_eq!(token, "race-token");
         state.pool.close().await;
         Ok(())
     }
@@ -693,6 +1000,8 @@ mod tests {
                 tx: Some(tx),
                 connected_at: now_ms(),
                 last_seen_at: now_ms(),
+                last_error: None,
+                last_success_at: None,
             },
         );
 
@@ -827,6 +1136,8 @@ mod tests {
                     tx: Some(tx),
                     connected_at: now_ms(),
                     last_seen_at: now_ms(),
+                    last_error: None,
+                    last_success_at: None,
                 },
             );
             receivers.push(rx);

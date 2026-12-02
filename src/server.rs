@@ -1,10 +1,10 @@
-use std::{net::SocketAddr, sync::atomic::Ordering, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 
 use anyhow::Context;
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use serde_json::json;
 
-use crate::{bootstrap, channel, config::Config, gateway, state::AppState, timeutil::now_ms, web};
+use crate::{bootstrap, channel, config::Config, gateway, state::AppState, web};
 
 /// 启动网关服务。
 pub async fn run(config: Config) -> anyhow::Result<()> {
@@ -26,14 +26,14 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     // 实例锁在写库与通道初始化之前取得，并持有到进程退出。
     let _instance_lock = crate::lock::acquire_for_database(&config.database.url)?;
     let state = bootstrap::init(config).await?;
+    // 先绑定监听地址，再启动通道和 dispatcher；端口冲突不能留下上游连接。
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("bind {addr}"))?;
     let supervisors = channel::start_all(&state).await?;
     let dispatcher = gateway::spawn(state.clone());
 
     let app = app(state.clone());
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("bind {addr}"))?;
     tracing::info!(%addr, "http server listening");
 
     let shutdown_receiver = state.shutdown_receiver();
@@ -56,7 +56,12 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         Err(_) => tracing::warn!("http connections did not close in time; continuing shutdown"),
     }
     channel::shutdown_all(&state, supervisors, CHANNEL_DRAIN).await;
-    state.pool.close().await;
+    if tokio::time::timeout(POOL_CLOSE_TIMEOUT, state.pool.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("database pool close timed out; exiting with remaining tasks abandoned");
+    }
     Ok(())
 }
 
@@ -64,6 +69,8 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 const WS_CLOSE_WAIT: Duration = Duration::from_secs(3);
 /// 等待通道 worker 排空队列并完成在途发送的最长时间。
 const CHANNEL_DRAIN: Duration = Duration::from_secs(5);
+/// 所有通道取消后关闭数据库连接池的剩余预算。
+const POOL_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 构造完整 HTTP 路由；WebUI 关闭时不会挂载任何 `/ui` 或 `/static` 路由。
 pub fn app(state: AppState) -> Router {
@@ -93,10 +100,10 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     .await
     .is_ok_and(|result| result.is_ok());
 
-    let last_tick = state.health.dispatcher_last_tick_ms.load(Ordering::Relaxed);
-    let tick_ms = state.config.gateway.dispatch_tick_ms.max(10) as i64;
-    let stale_after_ms = tick_ms.saturating_mul(3).max(1_000);
-    let dispatcher_ok = last_tick > 0 && now_ms().saturating_sub(last_tick) <= stale_after_ms;
+    let dispatcher_ok = state.health.dispatcher_is_fresh(
+        crate::timeutil::now_ms(),
+        state.config.gateway.dispatch_tick_ms.max(10),
+    );
     let ready = db_ok && dispatcher_ok;
     let status = if ready {
         StatusCode::OK

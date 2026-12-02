@@ -1,6 +1,6 @@
 # 客户端 WebSocket 协议 v1alpha4
 
-- 状态：当前版本
+- 状态：历史版本，已被 v1alpha5 取代
 - 日期：2026-11-30
 - 子协议：`im-gateway.client.v1alpha4`
 - 传输：`ws://`（开发）或 `wss://`（生产）

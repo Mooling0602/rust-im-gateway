@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::config::ChannelConfig;
@@ -41,20 +40,20 @@ impl MockAdapter {
 
 #[async_trait]
 impl ChannelAdapter for MockAdapter {
-    async fn send(&self, target: &str, _payload: &[u8]) -> Result<SendOutcome> {
+    async fn send(&self, _target: &str, _payload: &[u8]) -> SendOutcome {
         // 模拟上游发送耗时，避免退化成同步回包。
         tokio::time::sleep(self.delay).await;
         tracing::info!(
             platform = %self.platform,
             account = %self.account,
-            target = %target,
             "mock channel sent"
         );
-        Ok(SendOutcome {
-            ok: !self.fail,
-            detail: self
-                .fail
-                .then(|| "mock adapter configured to fail".to_owned()),
-        })
+        if self.fail {
+            return SendOutcome::Rejected(super::ChannelError::new(
+                super::ChannelErrorKind::Rejected,
+                "mock adapter configured to fail",
+            ));
+        }
+        SendOutcome::accepted()
     }
 }

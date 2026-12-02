@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicI64, Ordering},
     },
+    time::Instant,
 };
 
 use sqlx::SqlitePool;
@@ -13,6 +14,72 @@ use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::{config::Config, crypto::Crypto, throttle::LoginThrottle};
+
+/// 平台无关的通道错误类别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelErrorKind {
+    Authentication,
+    Authorization,
+    RateLimited,
+    Timeout,
+    Unavailable,
+    InvalidRequest,
+    Rejected,
+    Internal,
+    Unknown,
+}
+
+impl ChannelErrorKind {
+    /// 用于日志与状态的稳定标识，不依赖平台错误文案。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Authentication => "authentication",
+            Self::Authorization => "authorization",
+            Self::RateLimited => "rate_limited",
+            Self::Timeout => "timeout",
+            Self::Unavailable => "unavailable",
+            Self::InvalidRequest => "invalid_request",
+            Self::Rejected => "rejected",
+            Self::Internal => "internal",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// 初始化失败是否可以在退避后重试。
+    pub fn is_retryable(self) -> bool {
+        matches!(
+            self,
+            Self::RateLimited | Self::Timeout | Self::Unavailable | Self::Internal
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChannelErrorKind;
+
+    #[test]
+    fn error_kind_serialization_matches_its_stable_identifier() {
+        for kind in [
+            ChannelErrorKind::Authentication,
+            ChannelErrorKind::Authorization,
+            ChannelErrorKind::RateLimited,
+            ChannelErrorKind::Timeout,
+            ChannelErrorKind::Unavailable,
+            ChannelErrorKind::InvalidRequest,
+            ChannelErrorKind::Rejected,
+            ChannelErrorKind::Internal,
+            ChannelErrorKind::Unknown,
+        ] {
+            let rendered = serde_json::to_value(kind).expect("serialize error kind");
+            assert_eq!(
+                rendered,
+                serde_json::Value::String(kind.as_str().to_owned())
+            );
+        }
+    }
+}
 
 /// 客户端路由键：平台 + 上游账号。
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -32,23 +99,33 @@ impl RouteKey {
 }
 
 /// 通道运行时状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum ChannelState {
+    /// 正在初始化上游认证与连接。
+    Connecting,
     /// 可接收任务。
     Online,
+    /// 临时不可用，正在退避重连。
+    Reconnecting,
     /// 已配置但被禁用。
     Disabled,
     /// 适配器启动或运行失败。
     Error,
+    /// 正在停机，不再接收新任务。
+    Draining,
 }
 
 impl ChannelState {
     /// 用于 WebUI 和日志的展示值。
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Connecting => "CONNECTING",
             Self::Online => "ONLINE",
+            Self::Reconnecting => "RECONNECTING",
             Self::Disabled => "DISABLED",
             Self::Error => "ERROR",
+            Self::Draining => "DRAINING",
         }
     }
 }
@@ -63,6 +140,10 @@ pub struct ChannelHandle {
     pub tx: Option<mpsc::Sender<ChannelCommand>>,
     pub connected_at: i64,
     pub last_seen_at: i64,
+    /// 最近一次结构化错误类别，不包含秘密或平台原始响应。
+    pub last_error: Option<ChannelErrorKind>,
+    /// 最近一次上游明确接受发送的时间。
+    pub last_success_at: Option<i64>,
 }
 
 /// 调度器投递给通道 worker 的命令。
@@ -109,6 +190,14 @@ impl Health {
     pub fn mark_dispatcher_failure(&self) {
         self.dispatcher_last_tick_ms.store(0, Ordering::Relaxed);
     }
+
+    /// dispatcher 是否在配置允许的窗口内完成过 tick。
+    pub fn dispatcher_is_fresh(&self, now_ms: i64, tick_ms: u64) -> bool {
+        let last_tick = self.dispatcher_last_tick_ms.load(Ordering::Relaxed);
+        let tick_ms = i64::try_from(tick_ms).unwrap_or(i64::MAX);
+        let stale_after_ms = tick_ms.saturating_mul(3).max(1_000);
+        last_tick > 0 && now_ms.saturating_sub(last_tick) <= stale_after_ms
+    }
 }
 
 /// 等待关闭广播；发送端被丢弃时按已关闭处理，避免调用方永久挂起。
@@ -130,6 +219,8 @@ pub struct AppState {
     pub health: Arc<Health>,
     /// 本次进程的实例标识；`/readyz` 返回它，部署脚本用来确认应答者身份。
     pub instance_id: String,
+    /// 进程启动时间；运行时长使用单调时钟，避免系统时间回拨影响。
+    pub started_at: Instant,
     /// 关闭广播；置 true 后 WS 会话与通道 worker 尽快退出。
     shutdown: Arc<watch::Sender<bool>>,
 }
@@ -147,6 +238,7 @@ impl AppState {
             login_throttle: Arc::new(LoginThrottle::new()),
             health: Arc::new(Health::default()),
             instance_id: Uuid::now_v7().to_string(),
+            started_at: Instant::now(),
             shutdown: Arc::new(shutdown),
         }
     }
@@ -158,7 +250,9 @@ impl AppState {
 
     /// 广播关闭；在途发送自然完成，新的领取与下发随即停止。
     pub fn begin_shutdown(&self) {
-        let _ = self.shutdown.send(true);
+        // send_replace 即使当前没有接收者也保留关闭值，避免 supervisor 尚未
+        // 进入退避等待时丢失停机信号，把正常排空误判为 worker 异常。
+        self.shutdown.send_replace(true);
     }
 
     /// 是否已进入关闭流程。

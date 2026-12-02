@@ -20,7 +20,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use rust_im_gateway::{bootstrap, config::Config, gateway, lock, server};
+use rust_im_gateway::{bootstrap, config::Config, gateway, lock, server, timeutil::now_ms};
 
 fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("im-gateway-lifecycle-{}", Uuid::now_v7()));
@@ -506,6 +506,102 @@ async fn interrupted_deliveries_recover_by_send_state() -> Result<()> {
     let again = gateway::dispatch::recover_interrupted_jobs(&pool).await?;
     assert_eq!(again, (0, 0));
     pool.close().await;
+    fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgraded_legacy_reopened_queue_expires_and_releases_inflight() -> Result<()> {
+    let dir = temp_dir();
+    let mut config = file_config(&dir);
+    config.gateway.bootstrap_client_token = Some("legacy-test-token".to_owned());
+    let now = now_ms();
+    {
+        let pool = bootstrap::open_database(&config).await?;
+        sqlx::query(
+            "INSERT INTO client_tokens (id, name, token_hash, created_at) \
+             VALUES ('legacy-token', 'test', 'legacy-hash', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await?;
+        // 旧基线在线超时转 FAILED 时没有清发送标记，客户端重开也没有重置；
+        // 升级前数据库可能已经留下这种 QUEUED 行。
+        sqlx::query(
+            "INSERT INTO outbound_jobs \
+             (id, client_token_id, platform, account, idempotency_key, target, \
+              payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+              created_at, updated_at, expires_at, dispatch_token, send_started_at) \
+             VALUES ('legacy-queued', 'legacy-token', 'mock', 'a', 'legacy-key', 'chat', \
+                     x'aa', x'bb', 'QUEUED', 1, ?, ?, ?, ?, 'stale-token', ?)",
+        )
+        .bind(now)
+        .bind(now - 20_000)
+        .bind(now - 10_000)
+        .bind(now - 1)
+        .bind(now - 10_000)
+        .execute(&pool)
+        .await?;
+    }
+
+    // 升级启动必须先恢复旧 QUEUED 标记；密文与 attempts 仍属于原任务。
+    let state = bootstrap::init(config).await?;
+    let (marker, dispatch_token, attempts, nonce, ciphertext): (
+        i64,
+        String,
+        i64,
+        Vec<u8>,
+        Vec<u8>,
+    ) = sqlx::query_as(
+        "SELECT send_started_at, dispatch_token, attempts, payload_nonce, payload_ciphertext \
+             FROM outbound_jobs WHERE id = 'legacy-queued'",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    assert_eq!(marker, 0);
+    assert_eq!(dispatch_token, "");
+    assert_eq!(attempts, 1);
+    assert_eq!(nonce, vec![0xaa]);
+    assert_eq!(ciphertext, vec![0xbb]);
+
+    let dispatcher = gateway::spawn(state.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let row: Option<(String, i64, i64, i64, String)> = sqlx::query_as(
+            "SELECT state, send_started_at, length(payload_nonce), length(payload_ciphertext), \
+             dispatch_token FROM outbound_jobs WHERE id = 'legacy-queued'",
+        )
+        .fetch_optional(&state.pool)
+        .await?;
+        let Some((state, marker, nonce_len, ciphertext_len, dispatch_token)) = row else {
+            bail!("legacy queued job disappeared before expiry was observed");
+        };
+        if state == "EXPIRED" {
+            assert_eq!(marker, 0);
+            assert_eq!((nonce_len, ciphertext_len), (0, 0));
+            assert_eq!(dispatch_token, "");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "legacy queued job did not expire, last state: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (active,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM outbound_jobs \
+         WHERE client_token_id = 'legacy-token' AND state IN ('QUEUED', 'DISPATCHED')",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    assert_eq!(
+        active, 0,
+        "expired legacy job must release inflight capacity"
+    );
+
+    dispatcher.abort();
+    let _ = dispatcher.await;
+    state.pool.close().await;
     fs::remove_dir_all(&dir)?;
     Ok(())
 }

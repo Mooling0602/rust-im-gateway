@@ -2,9 +2,11 @@
 
 IM 出口代理。网关进程直接连接上游 IM 通道、独占凭据与会话，下游服务只用 client token 连接一条 WebSocket，并按平台和账号提交出口消息。
 
-- 状态：v0.1 开发中；当前只实现进程内 mock 通道，真实上游 adapter 待实现。
-- 对外契约：[客户端 WebSocket 协议 v1alpha4](docs/protocol/client-ws-v1alpha4.md)。项目不提供官方客户端或 SDK，任何语言都可以按协议实现客户端。
+- 状态：v0.1 开发中；当前内置 mock 通道，已具备真实 adapter 的共享生命周期与统一状态快照，QQ 网络 adapter 待实现。
+- 对外契约：[客户端 WebSocket 协议 v1alpha5](docs/protocol/client-ws-v1alpha5.md)。项目不提供官方客户端或 SDK，任何语言都可以按协议实现客户端。
+- 路线图：[跨 IM 总路线图](docs/roadmap.md)（阶段、进度与统一规范）、[QQ 专项路线图](docs/roadmap-qq.md)。
 - 架构决策：[ADR 0006](docs/decisions/0006-job-retention-and-idempotency.md)（任务保留/幂等）、[ADR 0005](docs/decisions/0005-xdg-global-paths.md)（XDG 路径）、[ADR 0004](docs/decisions/0004-nixos-module.md)（NixOS 部署）、[ADR 0003](docs/decisions/0003-in-process-channels.md)（当前）、[ADR 0002](docs/decisions/0002-egress-proxy-pivot.md)（历史）、[ADR 0001](docs/decisions/0001-center-gateway-architecture.md)（历史）。
+- 通道契约：[ADR 0008](docs/decisions/0008-channel-lifecycle.md)（真实 adapter 生命周期、发送结果分类与统一状态快照）。
 
 ## 架构
 
@@ -32,7 +34,7 @@ cargo run -- server
 
 首次启动会在全局目录创建 `im-gateway.db`、`master.key`，并把生成的一次性 bootstrap client token 写成数据库旁 0600 的 `im-gateway.db.bootstrap-token` 文件（日志只记录路径，不回显明文；首行是来源标记，第二行是数据库身份，第三行才是令牌）。打开 `http://127.0.0.1:7080/ui` 查看通道和任务；未配置管理员密码时也会打印一次性 WebUI 密码。
 
-示例配置内置两个 mock 通道 `mock/mock-a` 和 `mock/mock-b`。用任意语言的 WebSocket 客户端连接 `ws://127.0.0.1:7080/v1/connect`，在 `Authorization: Bearer <client_token>` 中带上 token，按[协议文档](docs/protocol/client-ws-v1alpha4.md)发送 `message.send`。
+示例配置内置两个 mock 通道 `mock/mock-a` 和 `mock/mock-b`。用任意语言的 WebSocket 客户端连接 `ws://127.0.0.1:7080/v1/connect`，在 `Authorization: Bearer <client_token>` 中带上 token，按[协议文档](docs/protocol/client-ws-v1alpha5.md)发送 `message.send`。
 
 ## 后台运行
 
@@ -101,7 +103,7 @@ read -rsp 'Password: ' PASSWORD; echo
 printf '%s' "$PASSWORD" | cargo run -- hash-password
 ```
 
-当前是早期开发基线。协议 v1alpha4 是破坏性升级，旧客户端需要更新子协议；数据库会通过 sqlx 自动应用 0002 索引迁移，升级前仍建议备份 `im-gateway.db` 与 `master.key`。
+当前是早期开发基线。协议 v1alpha5 是破坏性升级，旧客户端需要更新子协议；数据库会通过 sqlx 自动应用 0002 索引迁移，升级前仍建议备份 `im-gateway.db` 与 `master.key`。
 
 ### 从仓库旧布局迁移
 

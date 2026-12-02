@@ -32,6 +32,9 @@ job_ttl_secs = 604800
 terminal_retention_secs = 300
 dispatch_tick_ms = 250
 max_inflight_per_client = 16
+# 单通道初始化与单次发送超时；生产默认分别 10s/30s，允许 100–300000ms。
+channel_init_timeout_ms = 10000
+channel_send_timeout_ms = 30000
 
 # 网关进程内直接连接的上游通道；一个 [[channels]] 对应一个上游账号。
 # 当前只内置 mock；真实 adapter 待实现。修改后重启网关生效。

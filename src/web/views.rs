@@ -64,6 +64,7 @@ pub fn state_badge(state: &str) -> &'static str {
     match state {
         "ONLINE" | "SENT" | "ACTIVE" => "ok",
         "QUEUED" | "DISPATCHED" | "CONNECTING" => "warn",
+        "RECONNECTING" | "DRAINING" => "warn",
         "FAILED" | "ERROR" | "EXPIRED" => "bad",
         _ => "muted",
     }
@@ -106,6 +107,9 @@ pub struct ChannelRow {
     pub badge: &'static str,
     pub connected_at: String,
     pub last_seen_at: String,
+    pub queued: Option<u64>,
+    pub last_error: String,
+    pub last_success_at: String,
 }
 
 /// 登录页。

@@ -1,5 +1,10 @@
 /target
+/.agents/worktrees
 /.cargo-home
+/.nix-cache
+/.nix-portable
+/.nix-portable-bin
+/.nix-tmp
 /data
 /result
 /result-*

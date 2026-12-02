@@ -44,8 +44,11 @@
           <th>账号</th>
           <th>显示名称</th>
           <th>状态</th>
-          <th>连接时间（UTC）</th>
-          <th>最后活跃（UTC）</th>
+           <th>连接时间（UTC）</th>
+           <th>最后活跃（UTC）</th>
+           <th>积压任务</th>
+           <th>最近错误</th>
+           <th>最近成功（UTC）</th>
         </tr>
       </thead>
       <tbody>
@@ -55,8 +58,11 @@
           <td class="mono">{{ channel.account }}</td>
           <td>{{ channel.display_name }}</td>
           <td><span class="badge badge-{{ channel.badge }}">{{ channel.state }}</span></td>
-          <td class="mono nowrap">{{ channel.connected_at }}</td>
-          <td class="mono nowrap">{{ channel.last_seen_at }}</td>
+           <td class="mono nowrap">{{ channel.connected_at }}</td>
+           <td class="mono nowrap">{{ channel.last_seen_at }}</td>
+           <td class="mono">{% if channel.queued.is_some() %}{{ channel.queued.unwrap() }}{% else %}未知{% endif %}</td>
+           <td class="mono">{{ channel.last_error }}</td>
+           <td class="mono nowrap">{{ channel.last_success_at }}</td>
         </tr>
         {% endfor %}
       </tbody>

@@ -1,6 +1,6 @@
 //! 客户端 WS：鉴权、握手、请求分发与事件推送。
 //!
-//! 帧格式遵循 `docs/protocol/client-ws-v1alpha4.md`。
+//! 帧格式遵循 `docs/protocol/client-ws-v1alpha5.md`。
 
 use std::{
     error::Error as _,
@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// 本端点支持的客户端子协议。
-const PROTOCOL: &str = "im-gateway.client.v1alpha4";
+const PROTOCOL: &str = "im-gateway.client.v1alpha5";
 /// 单条消息正文上限，与协议一致（64 KiB）。
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// 单帧/单消息上限；为 64 KiB 正文的 JSON 转义留出空间。
@@ -444,7 +444,8 @@ async fn message_send(
         let updated = sqlx::query(
             "UPDATE outbound_jobs \
              SET platform = ?, account = ?, target = ?, payload_nonce = ?, payload_ciphertext = ?, \
-                 state = 'QUEUED', attempts = 0, dispatch_token = '', next_attempt_at = ?, last_error = NULL, \
+                 state = 'QUEUED', attempts = 0, dispatch_token = '', send_started_at = 0, \
+                 next_attempt_at = ?, last_error = NULL, \
                  created_at = ?, updated_at = ?, expires_at = ? \
              WHERE id = ? AND client_token_id = ? AND idempotency_key = ? \
                AND state IN ('FAILED', 'EXPIRED')",
@@ -534,7 +535,7 @@ async fn message_send(
     Ok(job_accepted(job_id, "QUEUED", now))
 }
 
-/// 只允许投递到当前在线且 worker 未退出的通道。
+/// 只允许投递到未停机且未禁用的通道；暂时离线仍可持久排队。
 async fn ensure_route_available(
     state: &AppState,
     platform: &str,
@@ -548,6 +549,12 @@ async fn ensure_route_available(
             "platform/account is not configured",
         ));
     };
+    if state.is_shutting_down() || route.state == ChannelState::Draining {
+        return Err(ProtocolError::new(
+            "route.unavailable",
+            "gateway is shutting down",
+        ));
+    }
     if route.state == ChannelState::Disabled {
         return Err(ProtocolError::new(
             "route.unavailable",

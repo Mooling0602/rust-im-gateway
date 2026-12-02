@@ -25,7 +25,7 @@ use rust_im_gateway::{
     crypto::Crypto,
     gateway,
     hash::sha256_hex,
-    state::AppState,
+    state::{AppState, ChannelState, RouteKey},
     timeutil::now_ms,
 };
 
@@ -172,7 +172,7 @@ async fn message_send_reaches_sent_and_is_idempotent() -> Result<()> {
         .to_owned();
     assert_eq!(accepted["result"]["state"], "QUEUED");
 
-    send_request(&mut client, "message.send", params).await?;
+    send_request(&mut client, "message.send", params.clone()).await?;
     let duplicate = recv_result(&mut client).await?;
     assert_eq!(duplicate["ok"], true);
     assert_eq!(duplicate["result"]["job_id"], job_id);
@@ -254,6 +254,44 @@ async fn routes_to_two_channels_and_rejects_unknown_routes() -> Result<()> {
     let rejected = recv_result(&mut client).await?;
     assert_eq!(rejected["ok"], false);
     assert_eq!(rejected["error"]["code"], "route.unavailable");
+
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn draining_route_rejects_new_messages_without_queuing() -> Result<()> {
+    let center = TestCenter::start().await?;
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let key = RouteKey::new(PLATFORM, "mock-a");
+    center
+        .state
+        .channels
+        .write()
+        .await
+        .get_mut(&key)
+        .expect("configured route")
+        .state = ChannelState::Draining;
+
+    send_request(
+        &mut client,
+        "message.send",
+        json!({
+            "platform": PLATFORM,
+            "account": "mock-a",
+            "target": "chat-1",
+            "content": { "text": "must not queue" },
+            "idempotency_key": "shutdown-request",
+        }),
+    )
+    .await?;
+    let rejected = recv_result(&mut client).await?;
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["error"]["code"], "route.unavailable");
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM outbound_jobs")
+        .fetch_one(&center.pool)
+        .await?;
+    assert_eq!(count, 0);
 
     center.shutdown().await;
     Ok(())
@@ -515,6 +553,229 @@ async fn failed_job_is_reopened_with_the_same_job_id() -> Result<()> {
     .await?;
     assert_eq!(attempts, 1);
     assert_eq!((nonce_len, ciphertext_len), (0, 0));
+
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn started_job_past_ttl_stays_dispatched_until_delivery_resolves() -> Result<()> {
+    let center = TestCenter::start_with(|config| {
+        config.gateway.dispatch_tick_ms = 25;
+        config.gateway.channel_send_timeout_ms = 60_000;
+    })
+    .await?;
+    let crypto = Crypto::from_key([7u8; 32]);
+    let now = now_ms();
+    let job_id = seed_job(
+        &center,
+        &crypto,
+        "disabled",
+        "DISPATCHED",
+        1,
+        now,
+        now - 1_000,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE outbound_jobs SET dispatch_token = 'ttl-token', send_started_at = ? \
+         WHERE id = ?",
+    )
+    .bind(now)
+    .bind(&job_id)
+    .execute(&center.pool)
+    .await?;
+
+    // 已开始发送的任务即使超过 TTL，也不能提前暴露为可重开的 EXPIRED。
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let (job_state, token): (String, String) =
+        sqlx::query_as("SELECT state, dispatch_token FROM outbound_jobs WHERE id = ?")
+            .bind(&job_id)
+            .fetch_one(&center.pool)
+            .await?;
+    assert_eq!(job_state, "DISPATCHED");
+    assert_eq!(token, "ttl-token");
+
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let params = json!({
+        "platform": PLATFORM,
+        "account": "mock-a",
+        "target": "chat-1",
+        "content": { "text": "must not overtake the first send" },
+        "idempotency_key": job_id,
+    });
+    send_request(&mut client, "message.send", params.clone()).await?;
+    let result = recv_result(&mut client).await?;
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["result"]["job_id"], job_id);
+    assert_eq!(result["result"]["state"], "DISPATCHED");
+
+    // 有界发送/领取超时结束后才失败关闭；迟到成功回执无法覆盖新领取。
+    // 测试不真实等待 60 秒发送超时，而是把领取时间 Aging 到扫描窗口之外。
+    sqlx::query("UPDATE outbound_jobs SET updated_at = ? WHERE id = ?")
+        .bind(now_ms() - 70_000)
+        .bind(&job_id)
+        .execute(&center.pool)
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let (job_state, error, token): (String, String, String) = sqlx::query_as(
+            "SELECT state, COALESCE(last_error, ''), dispatch_token \
+             FROM outbound_jobs WHERE id = ?",
+        )
+        .bind(&job_id)
+        .fetch_one(&center.pool)
+        .await?;
+        if job_state == "FAILED" {
+            assert!(error.contains("same idempotency key"));
+            assert_eq!(token, "");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "job did not fail closed, last state: {job_state}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    send_request(&mut client, "message.send", params).await?;
+    let reopened = recv_result(&mut client).await?;
+    assert_eq!(reopened["ok"], true);
+    assert_eq!(reopened["result"]["job_id"], job_id);
+    assert_eq!(reopened["result"]["state"], "QUEUED");
+    center.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_out_job_reopened_offline_expires_and_releases_inflight() -> Result<()> {
+    let center = TestCenter::start_with(|config| {
+        config.gateway.dispatch_tick_ms = 25;
+        config.gateway.channel_send_timeout_ms = 60_000;
+        config.gateway.max_inflight_per_client = 1;
+    })
+    .await?;
+    let crypto = Crypto::from_key([7u8; 32]);
+    let now = now_ms();
+    let job_id = seed_job(
+        &center,
+        &crypto,
+        "mock-a",
+        "DISPATCHED",
+        1,
+        now - 70_000,
+        now + 1_000,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE outbound_jobs SET dispatch_token = 'timeout-token', send_started_at = ? \
+         WHERE id = ?",
+    )
+    .bind(now - 70_000)
+    .bind(&job_id)
+    .execute(&center.pool)
+    .await?;
+
+    // 已开始发送的超时任务必须失败关闭并清掉发送起点，才能暴露为可重开终态。
+    wait_job_state(&center.pool, &job_id, "FAILED").await?;
+    let (error, send_started_at, nonce_len, ciphertext_len): (String, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT last_error, send_started_at, length(payload_nonce), length(payload_ciphertext) \
+         FROM outbound_jobs WHERE id = ?",
+        )
+        .bind(&job_id)
+        .fetch_one(&center.pool)
+        .await?;
+    assert!(error.contains("same idempotency key"));
+    assert_eq!(send_started_at, 0);
+    assert_eq!((nonce_len, ciphertext_len), (0, 0));
+
+    // 模拟旧版本遗留的终态行：重开路径必须独自清除残留标记，不能依赖
+    // 本次终态转换已经清零，否则升级前留下的 FAILED 任务重开后仍无法过期。
+    sqlx::query("UPDATE outbound_jobs SET send_started_at = ? WHERE id = ?")
+        .bind(now - 70_000)
+        .bind(&job_id)
+        .execute(&center.pool)
+        .await?;
+
+    {
+        let mut channels = center.state.channels.write().await;
+        let route = channels
+            .get_mut(&RouteKey::new(PLATFORM, "mock-a"))
+            .context("mock-a route missing")?;
+        route.state = ChannelState::Error;
+        route.tx = None;
+    }
+    let mut client = connect_client(center.addr, CLIENT_TOKEN).await?;
+    let params = json!({
+        "platform": PLATFORM,
+        "account": "mock-a",
+        "target": "chat-1",
+        "content": { "text": "retry while route is offline" },
+        "idempotency_key": job_id,
+        "ttl_secs": 1,
+    });
+    send_request(&mut client, "message.send", params).await?;
+    let reopened = recv_result(&mut client).await?;
+    assert_eq!(reopened["ok"], true, "reopen rejected: {reopened}");
+    assert_eq!(reopened["result"]["job_id"], job_id);
+    assert_eq!(reopened["result"]["state"], "QUEUED");
+    let (reopened_expires_at,): (i64,) =
+        sqlx::query_as("SELECT expires_at FROM outbound_jobs WHERE id = ?")
+            .bind(&job_id)
+            .fetch_one(&center.pool)
+            .await?;
+    let reopened_at = reopened["result"]["accepted_at"]
+        .as_i64()
+        .context("reopened result missing accepted_at")?;
+    let reopened_marker =
+        sqlx::query_scalar::<_, i64>("SELECT send_started_at FROM outbound_jobs WHERE id = ?")
+            .bind(&job_id)
+            .fetch_one(&center.pool)
+            .await?;
+    assert_eq!(reopened_marker, 0);
+
+    // 路由保持离线，重开任务必须按新 TTL 过期并清空密文，不能永久滞留 QUEUED。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let row: Option<(String, i64, i64, String)> = sqlx::query_as(
+            "SELECT state, send_started_at, length(payload_nonce), COALESCE(last_error, '') \
+             FROM outbound_jobs WHERE id = ?",
+        )
+        .bind(&job_id)
+        .fetch_optional(&center.pool)
+        .await?;
+        let Some((state, marker, nonce_len, error)) = row else {
+            bail!("job disappeared before terminal state was observed");
+        };
+        if state == "EXPIRED" {
+            assert_eq!(marker, 0);
+            assert_eq!(nonce_len, 0);
+            assert!(error.contains("expired"));
+            assert_eq!(reopened_expires_at, reopened_at + 1_000);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "reopened job did not expire, last state: {state}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // EXPIRED 已释放 per-token inflight，新任务可以立即入队。
+    let next = json!({
+        "platform": PLATFORM,
+        "account": "mock-a",
+        "target": "chat-1",
+        "content": { "text": "next job" },
+        "idempotency_key": "next-after-expiry",
+    });
+    send_request(&mut client, "message.send", next).await?;
+    let next_result = recv_result(&mut client).await?;
+    assert_eq!(
+        next_result["ok"], true,
+        "inflight slot was not released: {next_result}"
+    );
 
     center.shutdown().await;
     Ok(())
@@ -855,11 +1116,20 @@ async fn connect_client(
     token: &str,
 ) -> Result<WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
     let request = ClientRequestBuilder::new(format!("ws://{addr}/v1/connect").parse::<Uri>()?)
-        .with_header("Authorization", format!("Bearer {token}"));
-    let (mut socket, _) = connect_async(request).await.context("connect client")?;
+        .with_header("Authorization", format!("Bearer {token}"))
+        .with_header("Sec-WebSocket-Protocol", "im-gateway.client.v1alpha5");
+    let (mut socket, response) = connect_async(request).await.context("connect client")?;
+    assert_eq!(
+        response.headers().get("Sec-WebSocket-Protocol"),
+        Some(
+            &"im-gateway.client.v1alpha5"
+                .parse()
+                .expect("protocol header")
+        )
+    );
     let hello = recv_json(&mut socket).await?;
     assert_eq!(hello["type"], "hello_ok");
-    assert_eq!(hello["payload"]["protocol"], "im-gateway.client.v1alpha4");
+    assert_eq!(hello["payload"]["protocol"], "im-gateway.client.v1alpha5");
     assert!(
         hello["payload"]["session_id"]
             .as_str()

@@ -354,11 +354,22 @@ async fn fetch_recent_jobs(state: &AppState, limit: i64) -> Result<Vec<JobRow>, 
 }
 
 async fn fetch_channels(state: &AppState) -> Vec<ChannelRow> {
+    let status = crate::status::snapshot(state).await;
     let channels = state.channels.read().await;
+    let queued: std::collections::HashMap<_, _> = status
+        .upstreams
+        .into_iter()
+        .filter_map(|upstream| {
+            upstream
+                .queued
+                .map(|count| ((upstream.platform, upstream.account), count))
+        })
+        .collect();
     let mut rows: Vec<ChannelRow> = channels
         .values()
         .map(|channel| {
             let state_value = channel.state.as_str();
+            let route = (channel.platform.clone(), channel.account.clone());
             ChannelRow {
                 platform: channel.platform.clone(),
                 account: channel.account.clone(),
@@ -367,6 +378,15 @@ async fn fetch_channels(state: &AppState) -> Vec<ChannelRow> {
                 badge: state_badge(state_value),
                 connected_at: format_ms(channel.connected_at),
                 last_seen_at: format_ms(channel.last_seen_at),
+                queued: queued.get(&route).copied(),
+                last_error: channel
+                    .last_error
+                    .map(|error| error.as_str().to_owned())
+                    .unwrap_or_else(|| "—".to_owned()),
+                last_success_at: channel
+                    .last_success_at
+                    .map(format_ms)
+                    .unwrap_or_else(|| "—".to_owned()),
             }
         })
         .collect();

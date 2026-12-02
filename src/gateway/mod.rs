@@ -1,6 +1,6 @@
 //! 数据面：客户端 WS 与进程内通道调度。
 //!
-//! 客户端协议见 `docs/protocol/client-ws-v1alpha4.md`。
+//! 客户端协议见 `docs/protocol/client-ws-v1alpha5.md`。
 
 pub mod client;
 pub mod dispatch;
