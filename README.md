@@ -2,11 +2,10 @@
 
 IM 出口代理。网关进程直接连接上游 IM 通道、独占凭据与会话，下游服务只用 client token 连接一条 WebSocket，并按平台和账号提交出口消息。
 
-- 状态：v0.1 开发中；当前内置 mock 通道，已具备真实 adapter 的共享生命周期与统一状态快照，QQ 网络 adapter 待实现。
+- 状态：v0.1 开发中；已内置 mock 与原生 Rust QQ 官方机器人 adapter，支持 QQ 群聊/单聊主动文本、入站 `/status` 与 WebUI 扫码/手动凭据管理；真实 QQ 端到端、故障矩阵与生产验收尚未完成。
 - 对外契约：[客户端 WebSocket 协议 v1alpha5](docs/protocol/client-ws-v1alpha5.md)。项目不提供官方客户端或 SDK，任何语言都可以按协议实现客户端。
 - 路线图：[跨 IM 总路线图](docs/roadmap.md)（阶段、进度与统一规范）、[QQ 专项路线图](docs/roadmap-qq.md)。
-- 架构决策：[ADR 0006](docs/decisions/0006-job-retention-and-idempotency.md)（任务保留/幂等）、[ADR 0005](docs/decisions/0005-xdg-global-paths.md)（XDG 路径）、[ADR 0004](docs/decisions/0004-nixos-module.md)（NixOS 部署）、[ADR 0003](docs/decisions/0003-in-process-channels.md)（当前）、[ADR 0002](docs/decisions/0002-egress-proxy-pivot.md)（历史）、[ADR 0001](docs/decisions/0001-center-gateway-architecture.md)（历史）。
-- 通道契约：[ADR 0008](docs/decisions/0008-channel-lifecycle.md)（真实 adapter 生命周期、发送结果分类与统一状态快照）。
+- 架构决策：[ADR 0009](docs/decisions/0009-qq-adapter-and-login.md)（QQ adapter、WebUI 单账号登录与运行期秘密）、[ADR 0008](docs/decisions/0008-channel-lifecycle.md)（真实 adapter 生命周期、发送结果分类与统一状态快照）、[ADR 0006](docs/decisions/0006-job-retention-and-idempotency.md)（任务保留/幂等）、[ADR 0005](docs/decisions/0005-xdg-global-paths.md)（XDG 路径）、[ADR 0004](docs/decisions/0004-nixos-module.md)（NixOS 部署）、[ADR 0003](docs/decisions/0003-in-process-channels.md)（当前）、[ADR 0002](docs/decisions/0002-egress-proxy-pivot.md)（历史）、[ADR 0001](docs/decisions/0001-center-gateway-architecture.md)（历史）。
 
 ## 架构
 
@@ -18,9 +17,9 @@ IM 出口代理。网关进程直接连接上游 IM 通道、独占凭据与会�
 
 - 网关启动时读取 `[[channels]]`，为每条启用通道创建一个 adapter 和发送 worker。
 - 网关是唯一的常驻 daemon；WebUI 由 daemon 提供，`client-token` 等 CLI 是短命令。
-- adapter 直接连接上游平台，凭据和会话只在网关进程内；没有独立 node/connector 进程。
+- adapter 直接连接上游平台，凭据和会话只在网关进程内；没有独立 node/connector 进程。QQ AppSecret 可保存在数据库旁 0700 专用目录的 0600 运行期记录中，不写入 SQLite 或 Nix store。
 - 客户端建连只用 client token；`message.send` 用 `(platform, account)` 选择已配置通道。
-- 不维护账号池、租户、租约或 fencing token；通道来自配置，WebUI 只读展示状态。
+- 不维护账号池、租户、租约或 fencing token；通道来自配置，WebUI 只管理已配置 QQ 路由的凭据与启用状态。非 mock 平台按 platform 限制单账号，mock 可配置多个账号。
 - 出口任务密文落库，带 TTL 与幂等键；进入终态后清空密文，并在短期保留窗口结束后删除整行，不保存聊天历史。
 
 ## 快速开始
@@ -62,7 +61,7 @@ cp im-gateway.example.toml "$APP_DIR/im-gateway.toml"
 - 状态、日志和重启：`systemctl --user status im-gateway`、`journalctl --user -u im-gateway -f`、`systemctl --user restart im-gateway`。日志也包含首次打开 WebUI 登录页时生成的一次性密码；生产环境应配置 `webui.admin_password_hash`，不要依赖一次性密码。
 - 网关按单实例设计；daemon 启动时对数据库取文件锁，同一数据库的第二个实例会直接启动失败。不要让两个 daemon 同时使用同一个端口。
 - `client-token` 命令直接使用 SQLite WAL 连接，可在 daemon 运行时执行；新 token 在下一次 WS 鉴权立即可用，吊销也在下一次请求时生效，不需要重启 daemon。
-- WebUI 与 CLI 共享同一个 daemon/数据库；当前 token 管理入口在 CLI，WebUI 负责登录、状态、任务与通道展示。
+- WebUI 与 CLI 共享同一个 daemon/数据库；token 管理入口在 CLI，WebUI 负责登录、状态、任务与 QQ 凭据管理。
 - 默认配置、SQLite 和 master key 都在 `${XDG_CONFIG_HOME:-$HOME/.config}/rust-im-gateway/`；生产环境可以把 `database.url` 和 `master_key_file` 改到独立的持久目录。不要把真实凭据提交到仓库。
 - 这是用户级服务；系统级服务需要自行把 unit 放到 `/etc/systemd/system` 并设置 `User`/`Group` 与目录权限，当前不提供一键脚本。
 
@@ -94,6 +93,25 @@ adapter = "mock"
 enabled = true
 ```
 
+QQ 配置使用同一结构，但 `platform` 与 `adapter` 都必须是 `qq`；首版只允许一条 QQ 路由。`options.app_id` 可省略，由 WebUI 首次扫码或手动绑定时写入运行期记录；AppSecret 通过 `app_secret_env` 指定的环境变量或 WebUI 提供：
+
+```toml
+[[channels]]
+platform = "qq"
+account = "primary"
+display_name = "QQ primary"
+adapter = "qq"
+enabled = true
+
+[channels.options]
+app_secret_env = "IM_GATEWAY_QQ_APP_SECRET"
+environment = "production"
+```
+
+WebUI 的 QQ 页面同时提供官方扫码与 App ID/App Secret 手动配置。扫码由服务端保管 AES key，每 2 秒自动轮询；手机确认后由独立后台任务获取凭据、调用 QQ token 接口验证并保存，无需浏览器继续运行，页面进入后台或关闭都不影响服务端提交。换绑的断服提示与确认在生成二维码前完成；后台任务只持有创建时通过同源、CSRF 与确认校验的能力，在 token 验证后重新读取会话存在性、到期时间与 CSRF 摘要，并复核路由版本、任务身份和有效期。任务 TTL 为 10 分钟且不能超过会话有效期，停机或过期仍可能阻止保存；在原子落盘点取得提交权后，即使随后退出登录或停机也会完成已授权的持久化与恢复，不能把已经改名的记录回滚。验证或保存失败会保留旧绑定与 TTL 内的完成凭据，页面显示脱敏错误和恢复入口；只有显式点击才重新提交，不会每 2 秒自动重复请求上游。已结束的失败任务可显式重新生成二维码，正在等待或保存的任务不可替换；提交后的清理不会取消新 revision 下刚创建的二维码。凭据临时文件在最终授权后带持久授权标记，重启只恢复标记与内容全部匹配的写入，未授权临时内容不会被自动转正。运行期记录覆盖静态 AppID/环境变量秘密，撤销后的 disabled tombstone 在重启后仍优先于静态配置。
+
+QQ 客户端目标精确使用 `c2c:<user_openid>` 或 `group:<group_openid>`；非法目标在入队前返回 `request.invalid`。主动文本只支持纯文本，入站只对 `/status` 做一次被动回复，不保存聊天历史。
+
 敏感项优先用环境变量覆盖：`IM_GATEWAY_MASTER_KEY`、`IM_GATEWAY_ADMIN_PASSWORD`、`IM_GATEWAY_ADMIN_PASSWORD_HASH`、`IM_GATEWAY_CLIENT_TOKEN`、`IM_GATEWAY_DATABASE_URL`。
 
 生成管理员密码哈希：
@@ -103,7 +121,7 @@ read -rsp 'Password: ' PASSWORD; echo
 printf '%s' "$PASSWORD" | cargo run -- hash-password
 ```
 
-当前是早期开发基线。协议 v1alpha5 是破坏性升级，旧客户端需要更新子协议；数据库会通过 sqlx 自动应用 0002 索引迁移，升级前仍建议备份 `im-gateway.db` 与 `master.key`。
+当前是早期开发基线。协议 v1alpha5 是破坏性升级，旧客户端需要更新子协议；数据库会通过 sqlx 自动应用 0002 索引迁移，升级前仍建议备份 `im-gateway.db`、`master.key` 与整个 `<数据库名>.credentials/` 目录。丢失 QQ 运行期记录后需要重新绑定，但不会泄露历史消息。
 
 ### 从仓库旧布局迁移
 
@@ -125,6 +143,8 @@ cp -a im-gateway.toml "$APP_DIR/im-gateway.toml"
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo test --test webui_qq_flow
+node --test tests/frontend/*.test.mjs
 cargo run -- server
 cargo run -- migrate
 cargo run -- check
@@ -152,10 +172,10 @@ cargo run -- client-token revoke <id>
 
 ## 安全
 
-- 生产必须使用 TLS；上游凭据与会话只存在于网关进程，禁止把 token、密钥或真实上游地址提交到仓库。
+- 生产必须使用 TLS；上游凭据与会话只存在于网关进程及权限受限的 QQ 运行期记录中，禁止把 token、密钥或真实上游地址提交到仓库。
 - 出口任务 payload 使用 XChaCha20-Poly1305 信封加密；client token 只存 SHA-256 摘要。
-- 管理员密码用 Argon2id；WebUI 同源校验只对 loopback Host 兼容 Android WebView 的 `Origin: null`，其他 Origin 仍拒绝。
-- 网关当前按单实例设计；多实例会重复登录同一上游账号。真实 adapter 的登录、重连和故障切换需要单独实现。
+- 管理员密码用 Argon2id；登录同源校验只对 loopback Host 兼容 Android WebView 的 `Origin: null`。QQ 敏感 POST 必须有且仅有一个非 `null` Origin，并匹配公开来源或 Host，同时校验会话 CSRF 与动作绑定 CSRF；扫码换绑在生成二维码前确认，之后由服务端后台任务自动提交，不再要求二次点击。后台任务不保存原始 CSRF，只保存创建时校验得到的摘要与会话归属，并在最终原子改名前同步复核提交许可。
+- 网关按单实例设计；多实例会重复登录同一上游账号。QQ 登录、重连、限流与故障切换由 adapter 与共享生命周期处理，真实平台故障验收仍需单独执行。
 
 ## 许可
 

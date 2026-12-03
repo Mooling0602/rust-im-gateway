@@ -14,7 +14,7 @@
 
 ### 1. adapter 只负责平台协议
 
-- `ChannelAdapter` 提供异步 `init`、`shutdown` 和 `send`；`init` 与 `shutdown` 默认成功，mock 与其他无连接平台可以只实现 `send`。有状态连接通过 `events()` 订阅 `ChannelEvent::Disconnected`，由 supervisor 在运行期收到断线通知后停止领取、取消旧 worker、关闭旧会话并退避重连。
+- `ChannelAdapter` 提供异步 `init`、`shutdown` 和 `send`；`init` 与 `shutdown` 默认成功，mock 与其他无连接平台可以只实现 `send`。有状态连接通过 `events()` 订阅运行时事件：`ChannelEvent::Disconnected` 表示必须停止领取、取消旧 worker、关闭旧会话并退避重建；`ChannelEvent::Reconnecting` / `Reconnected` 表示 adapter 正在原 supervisor 内自行恢复，supervisor 只更新运行状态并保留 worker 与发送端，不重建 adapter。软事件在 Hold、Draining、代次不符或停机窗口内不得发布假 `ONLINE`，需要清理时沿用既有停止和回滚路径。
 - `init` 不写任务数据库、不启动 dispatcher、不实现无限重试；supervisor 负责初始化、退避、重建队列和关闭。
 - adapter 不直接访问 `AppState` 或 SQLite，不持有 client token，不决定任务 TTL、attempts、幂等和最终状态。
 - 平台目标语法由 adapter 层的静态校验函数处理，在入队前拒绝非法目标；校验不访问网络。mock 保持原有不透明目标行为。该校验机制是后续 QQ adapter 的验收要求；当前 S2 工厂仍只支持 mock，QQ adapter 与目标校验尚未实现。
@@ -40,7 +40,7 @@
 - 启用通道先注册为 `CONNECTING`，初始化成功后才进入 `ONLINE` 并允许 dispatcher 领取。
 - 临时初始化失败进入 `RECONNECTING` 并按指数退避重试；认证、授权、静态配置等非临时错误进入 `ERROR`，不无限重连。
 - worker panic 或不可恢复退出时标记 `ERROR`，关闭旧队列，退避后重新初始化；普通发送失败不退出 worker。
-- 运行期断线必须由 adapter 显式发布 `Disconnected`：临时错误进入 `RECONNECTING` 并重建，认证、授权等非临时错误进入 `ERROR` 并停止 supervisor；普通 `Retryable` 只表示当前消息可重试，不自动推断整个连接已断开。
+- 运行期断线必须由 adapter 显式发布事件：需要重建的临时断线发布 `Disconnected`，进入 `RECONNECTING` 并重建；认证、授权等非临时错误进入 `ERROR` 并停止 supervisor；可内部恢复的连接发布 `Reconnecting` / `Reconnected`，只切换 `RECONNECTING` / `ONLINE`，保留同一 worker 和发送端。普通 `Retryable` 只表示当前消息可重试，不自动推断整个连接已断开。初始化错误可携带平台 `retry_after`，supervisor 按该等待退避且允许停机打断，等待不占用通用初始化超时。
 - 停机时通道进入 `DRAINING`，停止接收新任务；supervisor 在既有 5 秒排空预算内调用 adapter `shutdown`，单次关闭最多等待 2 秒，重复调用必须安全。
 - 排空超时后主动 abort 所有 supervisor，并最多等待 250 毫秒确认取消；随后并发补调用 adapter `shutdown`，总预算 500 毫秒。数据库连接池关闭最多等待 500 毫秒，整个收尾不让未完成任务无限延长。
 - 排空超时后只取消并等待尚未完成的 supervisor，已完成的 `JoinHandle` 不得再次轮询，避免多通道混合快慢时触发 Tokio panic。

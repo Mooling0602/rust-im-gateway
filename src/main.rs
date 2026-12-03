@@ -22,10 +22,11 @@ async fn main() -> anyhow::Result<()> {
         None => (xdg::config_file()?, false),
     };
     // 显式指定的配置缺失时必须失败；默认路径缺失才退回开发用默认值。
-    let config = if explicit {
-        Config::load(&config_path)?
-    } else {
-        Config::load_or_default(&config_path)?
+    let config = match (&command, explicit) {
+        (Command::Check, true) => Config::load_for_check(&config_path)?,
+        (Command::Check, false) => Config::load_or_default_for_check(&config_path)?,
+        (_, true) => Config::load(&config_path)?,
+        (_, false) => Config::load_or_default(&config_path)?,
     };
 
     match command {

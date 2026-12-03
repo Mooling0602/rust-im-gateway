@@ -141,6 +141,41 @@ pub async fn snapshot(state: &AppState) -> StatusSnapshot {
     }
 }
 
+/// 跨平台统一的 `/status` 文本；最多 32 条上游与 8 KiB。
+pub fn render_text(snapshot: &StatusSnapshot) -> String {
+    let mut text = format!(
+        "rust-im-gateway v{}\nuptime_secs: {}\ndatabase: {}\ndispatcher: {}\nupstream_health: {}\nupstreams: {}\n",
+        snapshot.version,
+        snapshot.uptime_secs,
+        snapshot.database,
+        snapshot.dispatcher,
+        snapshot.upstream_health,
+        snapshot.upstreams.len().min(32),
+    );
+    for upstream in snapshot.upstreams.iter().take(32) {
+        let line = format!(
+            "- {}/{} state={} queued={} last_error={} last_success_at={}\n",
+            upstream.platform,
+            upstream.account,
+            upstream.state.as_str(),
+            upstream
+                .queued
+                .map_or_else(|| "unknown".to_owned(), |count| count.to_string()),
+            upstream
+                .last_error
+                .map_or_else(|| "none".to_owned(), |kind| kind.as_str().to_owned()),
+            upstream
+                .last_success_at
+                .map_or_else(|| "none".to_owned(), |value| value.to_string()),
+        );
+        if text.len().saturating_add(line.len()) > 8 * 1024 {
+            break;
+        }
+        text.push_str(&line);
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +205,7 @@ mod tests {
         state.channels.write().await.insert(
             key.clone(),
             ChannelHandle {
+                generation: 1,
                 platform: key.platform.clone(),
                 account: key.account.clone(),
                 display_name: "Private display name".to_owned(),
@@ -218,6 +254,7 @@ mod tests {
         state.channels.write().await.insert(
             disabled_key.clone(),
             ChannelHandle {
+                generation: 1,
                 platform: disabled_key.platform.clone(),
                 account: disabled_key.account.clone(),
                 display_name: "disabled".to_owned(),
@@ -233,6 +270,7 @@ mod tests {
         state.channels.write().await.insert(
             online_key.clone(),
             ChannelHandle {
+                generation: 1,
                 platform: online_key.platform.clone(),
                 account: online_key.account.clone(),
                 display_name: "online".to_owned(),

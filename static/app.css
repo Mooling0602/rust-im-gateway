@@ -501,6 +501,23 @@ select:focus {
   flex: none;
 }
 
+.qr {
+  width: min(280px, 100%);
+  height: auto;
+  object-fit: contain;
+  margin: 16px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: #ffffff;
+}
+
+.qr svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
 .danger-zone {
   margin-top: 22px;
   border-color: color-mix(in srgb, var(--bad) 32%, var(--border));

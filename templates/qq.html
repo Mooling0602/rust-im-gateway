@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>QQ 机器人</h1>
+    <p class="page-sub">管理当前配置中的单条 QQ 路由；保存后立即生效，无需重启。</p>
+  </div>
+</div>
+
+{% if configured %}
+<section class="panel">
+  <div class="panel-head">
+    <h2>{{ account }}</h2>
+    <span class="badge badge-{{ badge }}">{{ state }}</span>
+  </div>
+  <dl class="meta">
+    <dt>App ID</dt><dd>{{ app_id.as_deref().unwrap_or("未配置") }}</dd>
+    <dt>凭据来源</dt><dd>{{ source }}</dd>
+    <dt>运行期版本</dt><dd>{{ revision }}</dd>
+    <dt>最近错误</dt><dd>{{ last_error }}</dd>
+  </dl>
+  <p class="muted">AppSecret 与 access token 不会显示在此页面。撤销会持久化禁用标记，重启后也不会恢复静态配置。</p>
+  {% if !credential_store_configured %}
+  <div class="alert" role="alert">当前数据库未配置凭据存储，无法保存或撤销 QQ 凭据；手动配置、官方扫码和撤销绑定均不可用。请改用文件数据库后重启网关。</div>
+  {% endif %}
+  {% if bound && !disabled && credential_store_configured %}
+  <form class="inline-form" method="post" action="/ui/qq/revoke">
+    <input type="hidden" name="csrf" value="{{ ctx.csrf_token }}">
+    <input type="hidden" name="action_csrf" value="{{ revoke_csrf }}">
+    <input type="hidden" name="expected_revision" value="{{ revision }}">
+    <button class="btn btn-danger" type="submit">撤销绑定</button>
+  </form>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>手动配置</h2></div>
+  {% if credential_store_configured %}
+  <form method="post" action="/ui/qq/manual" class="form-grid" data-qq-manual-config>
+    <input type="hidden" name="csrf" value="{{ ctx.csrf_token }}">
+    <input type="hidden" name="action_csrf" value="{{ manual_csrf }}">
+    <input type="hidden" name="expected_revision" value="{{ revision }}">
+    <label>App ID<input name="app_id" value="{{ app_id.as_deref().unwrap_or("") }}" maxlength="128" autocomplete="off" required></label>
+    <label>App Secret<input type="password" name="app_secret" maxlength="32768" autocomplete="new-password" required></label>
+    <label class="check"><input type="checkbox" name="confirm_replace" value="1"> 继续操作会断开当前服务并接入所选机器人；扫码或手动换绑都可能使旧 Secret 失效。</label>
+    <button class="btn" type="submit">验证并保存</button>
+  </form>
+  {% else %}
+  <p class="empty">当前数据库未配置凭据存储，无法保存手动配置。</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>官方扫码</h2></div>
+  {% if credential_store_configured %}
+  <p>二维码由服务端生成，AppSecret 只在服务端解密并保存。服务端每 2 秒轮询扫码状态，手机确认后由独立后台任务自动验证并保存凭据，无需再次点击；页面可进入后台或关闭，均不依赖浏览器继续运行。任务有效期 10 分钟，且不能超过管理员会话有效期；停机仍可能阻止保存，服务端正在验证并保存时请留意页面状态或重新生成二维码。</p>
+  <p class="muted">本页面每 2 秒只读取并更新扫码状态，不刷新整页，不重置下方手动配置；不会自动重试验证或保存。</p>
+  <div id="qq-scan-state">
+    <p id="qq-poll-status" class="muted" role="status" aria-live="polite">{% if let Some(qr) = qr %}状态：{{ qr.status }}{% if qr.saving %}；服务端正在验证并保存凭据，请稍候。{% else %}。{% endif %}{% else %}当前没有进行中的扫码任务。{% endif %}</p>
+    <img id="qq-poll-qr" class="qr" alt="QQ 绑定二维码" {% if let Some(qr) = qr %}{% if !qr.qr_data_url.is_empty() %}src="{{ qr.qr_data_url }}"{% else %}hidden{% endif %}{% else %}hidden{% endif %} width="280" height="280">
+    <p id="qq-poll-detail" class="muted" {% if qr.is_none() %}hidden{% endif %}>状态：{% if let Some(qr) = qr %}{{ qr.status }}{% else %}无进行中的任务{% endif %}</p>
+    <div id="qq-poll-success" class="flash" role="status" hidden>
+      <strong>扫码任务已结束</strong>
+      <p>服务端可能已自动保存绑定，请刷新页面查看最新状态。</p>
+      <a href="/ui/qq">刷新页面</a>
+    </div>
+    <div id="qq-poll-revision-change" class="alert" role="alert" hidden>
+      <strong>服务端配置已更新</strong>
+      <p>扫码任务已失效，请刷新页面查看最新状态。当前手动配置输入已保留，但刷新页面前不会提交。</p>
+      <a href="/ui/qq">刷新页面</a>
+    </div>
+    <div id="qq-poll-server-error" class="alert alert-error" role="alert" {% if let Some(qr) = qr %}{% if qr.has_error %}{% else %}hidden{% endif %}{% else %}hidden{% endif %}>
+      <strong>扫码未保存</strong>
+      <p id="qq-poll-server-error-message">{% if let Some(qr) = qr %}{{ qr.error }}{% endif %}</p>
+    </div>
+    <div id="qq-poll-error" class="alert alert-error" role="alert" hidden>
+      <strong>扫码状态检查失败</strong>
+      <p id="qq-poll-error-message">请重新加载页面查看最新状态。</p>
+      <a href="/ui/qq">刷新页面</a>
+      <p class="hint">终态、过期或会话失败请重新生成二维码，或使用下方手动配置；若换绑失败，旧 Secret 可能已经失效。</p>
+    </div>
+    <div id="qq-poll-network-error" class="alert alert-error" role="alert" hidden>
+      <strong>扫码状态暂未更新</strong>
+      <p id="qq-poll-network-message"></p>
+      <p class="hint">页面会继续自动检查；下方手动配置不会被重置。</p>
+    </div>
+    <div id="qq-poll-retry-controls">
+      <button id="qq-poll-retryable" class="btn btn-ghost" type="button" hidden>重试验证并保存</button>
+      <button id="qq-poll-retry" class="btn btn-ghost" type="button" data-qq-manual-retry {% if let Some(qr) = qr %}{% if qr.can_retry %}{% else %}hidden{% endif %}{% else %}hidden{% endif %}>重试验证并保存</button>
+      <form method="post" action="/ui/qq/qr/create" class="inline-form" id="qq-poll-recreate" {% if let Some(qr) = qr %}{% if qr.can_recreate %}{% else %}hidden{% endif %}{% else %}hidden{% endif %}>
+        <input type="hidden" name="csrf" value="{{ ctx.csrf_token }}">
+        <input type="hidden" name="action_csrf" value="{{ qr_create_csrf }}">
+        <input type="hidden" name="submit_csrf" value="{{ qr_submit_csrf }}">
+        <input type="hidden" name="expected_revision" value="{{ revision }}">
+        {% if bound %}<label class="check"><input type="checkbox" name="confirm_replace" value="1"> 继续操作会断开当前服务并接入所选机器人；扫码可能使旧 Secret 失效。</label>{% endif %}
+        <button class="btn" type="submit">重新生成二维码</button>
+      </form>
+    </div>
+    {% if qr.is_some() %}
+    <form method="post" action="/ui/qq/qr/poll" class="inline-form" data-qq-poll>
+      <input type="hidden" name="csrf" value="{{ ctx.csrf_token }}">
+      <input type="hidden" name="action_csrf" value="{{ qr_poll_csrf }}">
+      <input type="hidden" name="submit_csrf" value="{{ qr_submit_csrf }}">
+      <input type="hidden" name="expected_revision" value="{{ revision }}">
+      <input type="hidden" name="retry" value="0">
+      <button class="btn" type="submit">刷新状态</button>
+    </form>
+    {% endif %}
+    {% if qr.is_none() %}
+    <form method="post" action="/ui/qq/qr/create" class="inline-form" id="qq-poll-create">
+      <input type="hidden" name="csrf" value="{{ ctx.csrf_token }}">
+      <input type="hidden" name="action_csrf" value="{{ qr_create_csrf }}">
+      <input type="hidden" name="submit_csrf" value="{{ qr_submit_csrf }}">
+      <input type="hidden" name="expected_revision" value="{{ revision }}">
+      {% if bound %}<label class="check"><input type="checkbox" name="confirm_replace" value="1"> 继续操作会断开当前服务并接入所选机器人；扫码可能使旧 Secret 失效。</label>{% endif %}
+      <button class="btn" type="submit">生成二维码</button>
+    </form>
+    {% endif %}
+  </div>
+  {% else %}
+  <div id="qq-scan-state">
+    <p id="qq-poll-status" class="alert" role="status" aria-live="polite">当前数据库未配置凭据存储，无法创建扫码任务。</p>
+  </div>
+  {% endif %}
+</section>
+{% else %}
+<section class="panel">
+  <p class="empty">配置中尚不存在 QQ 路由。请先添加 <code>platform = "qq"</code>、<code>adapter = "qq"</code> 的通道，再重新启动；本页只管理已配置路由。</p>
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}<script src="/static/qq.js?v=2" defer></script>{% endblock %}

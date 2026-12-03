@@ -136,7 +136,7 @@ nix run .#default -- client-token list
 | `settings` | `{}` | 生成 TOML 的配置集合，与 `configFile` 互斥 |
 | `configFile` | `null` | 直接提供完整配置文件；会复制到 `/etc/rust-im-gateway.toml` |
 | `environmentFile` | `null` | 运行时环境变量文件路径，不会复制进 Nix store |
-| `dataDir` | `/var/lib/rust-im-gateway` | SQLite、master key 与运行期文件目录 |
+| `dataDir` | `/var/lib/rust-im-gateway` | SQLite、master key、QQ 运行期凭据记录与运行期文件目录 |
 | `user` / `group` | `rust-im-gateway` | 服务用户和组；改成其他值时需自行创建 |
 
 `settings` 不要放 `gateway.master_key`、`gateway.bootstrap_client_token` 或 `webui.admin_password`；模块会拒绝这些配置，避免密钥进入 Nix store。敏感值通过 `environmentFile` 注入，文件内容示例：
@@ -144,6 +144,7 @@ nix run .#default -- client-token list
 ```sh
 IM_GATEWAY_MASTER_KEY=<base64 的 32 字节密钥>
 IM_GATEWAY_ADMIN_PASSWORD_HASH=<Argon2id 哈希>
+IM_GATEWAY_QQ_APP_SECRET=<首次启动用的 QQ AppSecret；已在 WebUI 绑定时可省略>
 ```
 
 该文件必须对服务用户可读，例如创建后设置权限：
@@ -172,7 +173,9 @@ systemctl restart rust-im-gateway
 
 首次启动生成的 bootstrap client token 写入 `dataDir` 下 0600 的 `im-gateway.db.bootstrap-token` 文件（按数据库命名；首行是来源标记，第二行是数据库身份，第三行才是令牌），日志只记录路径；未配置管理员密码时的一次性 WebUI 密码写入 journal。默认只监听 `127.0.0.1:7080`；如果改监听 `0.0.0.0`，需要同时配置 `networking.firewall.allowedTCPPorts = [ 7080 ]`，并自行在前面放 TLS 反向代理。模块不创建通道凭据、TLS 证书或反向代理。
 
-默认 `settings.channels` 为空时，网关会使用应用内建的 `mock/mock-bot` 通道；生产环境应显式配置真实通道。早期开发基线不提供历史数据库兼容迁移；0002 迁移只新增索引，可直接升级。遇到破坏性 schema 变化时仍需停止服务、备份后重建数据库。备份时同时保留 `im-gateway.db` 和 `master.key`，master key 丢失后已入队任务无法解密。
+默认 `settings.channels` 为空时，网关会使用应用内建的 `mock/mock-bot` 通道；生产环境应显式配置真实通道。QQ 通道的 `platform` 与 `adapter` 均为 `qq`，`options.app_id` 可省略，由 WebUI 首次扫码或手动绑定写入运行期记录；AppSecret 通过 `environmentFile` 或 WebUI 提供，不要写进 `settings` 或 `configFile`。运行期记录位于 `dataDir` 下 `<数据库名>.credentials/`，目录 0700、文件 0600，由服务用户持有；WebUI 撤销后的 disabled tombstone 在重启后仍优先于静态配置。
+
+早期开发基线不提供历史数据库兼容迁移；0002 迁移只新增索引，可直接升级。遇到破坏性 schema 变化时仍需停止服务、备份后重建数据库。备份时同时保留 `im-gateway.db`、`master.key` 与整个 `<数据库名>.credentials/` 目录；master key 丢失后已入队任务无法解密，QQ 运行期记录丢失后需要重新绑定，但不会泄露历史消息。
 
 ## 检查
 

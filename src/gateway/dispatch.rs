@@ -4,11 +4,11 @@ use std::{panic::AssertUnwindSafe, time::Duration};
 
 use futures_util::FutureExt;
 use sqlx::{QueryBuilder, Sqlite};
-use tokio::{sync::mpsc::error::TrySendError, task::JoinHandle};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::{
-    state::{AppState, ChannelCommand, ChannelState, GatewayEvent, RouteKey},
+    state::{AppState, ChannelCommand, ChannelSendError, ChannelState, GatewayEvent, RouteKey},
     timeutil::now_ms,
 };
 
@@ -191,7 +191,7 @@ struct DueJob {
     attempts: i64,
 }
 
-/// 下发单个任务：查路由 → claim → 解密 → 投递 worker。
+/// 下发单个任务：准入预检 → claim → 复核代次 → 解密 → 投递 worker。
 ///
 /// claim 必须在 `try_send` 之前完成，否则 worker 可能比 dispatcher 的
 /// `DISPATCHED` 更新更早返回，导致结果被 `state='DISPATCHED'` 条件丢弃。
@@ -208,7 +208,9 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
     } = job;
 
     let key = RouteKey::new(&platform, &account);
-    let Some(handle) = state.channels.read().await.get(&key).cloned() else {
+    let handle = state.channels.read().await.get(&key).cloned();
+    let adapter = state.channel_adapters.read().await.get(&key).cloned();
+    let Some(handle) = handle else {
         defer_unavailable(state, &id).await?;
         return Ok(());
     };
@@ -216,10 +218,21 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
         defer_unavailable(state, &id).await?;
         return Ok(());
     }
-    let Some(tx) = handle.tx else {
+    let Some(_tx) = handle.tx else {
         defer_unavailable(state, &id).await?;
         return Ok(());
     };
+
+    if let Some((generation, adapter)) = adapter {
+        if generation != handle.generation {
+            defer_unavailable(state, &id).await?;
+            return Ok(());
+        }
+        if let Some(delay) = adapter.admission(&target).await {
+            defer_admission(state, &id, delay).await?;
+            return Ok(());
+        }
+    }
 
     let now = now_ms();
     let dispatch_token = Uuid::now_v7().to_string();
@@ -238,6 +251,26 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
         return Ok(());
     }
     let attempt = attempts.saturating_add(1);
+
+    // claim 与投递之间路由可能已换绑；旧代次必须撤销本次领取，不能把任务
+    // 交给仍在关闭的旧发送端，也不能把新代次的任务错误标成已领取。
+    let current = state.channels.read().await.get(&key).cloned();
+    let Some(_current) = current.filter(|current| {
+        current.generation == handle.generation
+            && current.state == ChannelState::Online
+            && current.tx.is_some()
+    }) else {
+        restore_queued(
+            state,
+            &id,
+            &client_token_id,
+            attempt,
+            &dispatch_token,
+            "route generation changed before dispatch",
+        )
+        .await?;
+        return Ok(());
+    };
 
     let aad = format!("job:{id}");
     let payload = match state
@@ -263,15 +296,37 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
     // claim 成功后才广播 DISPATCHED；worker 此时尚未拿到命令。
     broadcast(state, &client_token_id, &id, "DISPATCHED", None);
 
-    match tx.try_send(ChannelCommand::Send {
+    let command = ChannelCommand::Send {
+        generation: handle.generation,
         job_id: id.clone(),
         client_token_id: client_token_id.clone(),
         dispatch_token: dispatch_token.clone(),
         target,
         payload,
-    }) {
+    };
+    let sent = {
+        let channels = match state.channels.try_read() {
+            Ok(channels) => channels,
+            Err(_) => {
+                restore_queued(
+                    state,
+                    &id,
+                    &client_token_id,
+                    attempt,
+                    &dispatch_token,
+                    "channel registry busy before dispatch",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        state
+            .channel_admission
+            .try_send(&key, handle.generation, &channels, command)
+    };
+    match sent {
         Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
+        Err(ChannelSendError::Full) => {
             restore_queued(
                 state,
                 &id,
@@ -282,7 +337,7 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
             )
             .await?;
         }
-        Err(TrySendError::Closed(_)) => {
+        Err(ChannelSendError::Closed) => {
             restore_queued(
                 state,
                 &id,
@@ -294,6 +349,22 @@ async fn dispatch_job(state: &AppState, job: DueJob) -> anyhow::Result<()> {
             .await?;
         }
     }
+    Ok(())
+}
+
+/// 准入等待不改变任务状态、attempts 或发送标记。
+async fn defer_admission(state: &AppState, job_id: &str, delay: Duration) -> anyhow::Result<()> {
+    let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+    let now = now_ms();
+    sqlx::query(
+        "UPDATE outbound_jobs SET next_attempt_at = ?, updated_at = ? \
+         WHERE id = ? AND state = 'QUEUED'",
+    )
+    .bind(now.saturating_add(delay_ms))
+    .bind(now)
+    .bind(job_id)
+    .execute(&state.pool)
+    .await?;
     Ok(())
 }
 
@@ -313,7 +384,7 @@ async fn defer_unavailable(state: &AppState, job_id: &str) -> anyhow::Result<()>
 }
 
 /// 入队失败时把已 claim 的任务放回 QUEUED，并撤销本次 attempts 计数。
-async fn restore_queued(
+pub(crate) async fn restore_queued(
     state: &AppState,
     job_id: &str,
     client_token_id: &str,
@@ -672,6 +743,45 @@ pub async fn recover_interrupted_jobs(pool: &sqlx::SqlitePool) -> anyhow::Result
     Ok((failed, requeued))
 }
 
+/// 只恢复一个已完全停止的旧路由代次，绝不触碰其他路由的领取。
+pub async fn recover_route_jobs(
+    pool: &sqlx::SqlitePool,
+    key: &RouteKey,
+) -> anyhow::Result<(u64, u64)> {
+    let now = now_ms();
+    let failed = sqlx::query(
+        "UPDATE outbound_jobs SET state = 'FAILED', \
+         last_error = 'channel stopped after delivery started; \
+         resend with the same idempotency key to retry', \
+         updated_at = ?, payload_nonce = ?, payload_ciphertext = ?, \
+         dispatch_token = '', send_started_at = 0 \
+         WHERE platform = ? AND account = ? AND state = 'DISPATCHED' AND send_started_at > 0",
+    )
+    .bind(now)
+    .bind(Vec::<u8>::new())
+    .bind(Vec::<u8>::new())
+    .bind(&key.platform)
+    .bind(&key.account)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    let requeued = sqlx::query(
+        "UPDATE outbound_jobs SET state = 'QUEUED', attempts = MAX(0, attempts - 1), \
+         next_attempt_at = ?, updated_at = ?, \
+         last_error = 'channel stopped before send; requeued', \
+         dispatch_token = '', send_started_at = 0 \
+         WHERE platform = ? AND account = ? AND state = 'DISPATCHED' AND send_started_at = 0",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(&key.platform)
+    .bind(&key.account)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok((failed, requeued))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,6 +793,93 @@ mod tests {
     use anyhow::Result;
     use sqlx::sqlite::SqlitePoolOptions;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn route_recovery_preserves_other_routes_and_queued_jobs() -> Result<()> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await?;
+        sqlx::migrate!().run(&pool).await?;
+        let now = now_ms();
+        sqlx::query(
+            "INSERT INTO client_tokens (id, name, token_hash, created_at) \
+             VALUES ('recovery-token', 'test', 'hash', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await?;
+        for (id, platform, account, state, started, nonce) in [
+            ("target-started", "qq", "a", "DISPATCHED", 1, vec![1u8]),
+            ("target-queued-claim", "qq", "a", "DISPATCHED", 0, vec![2u8]),
+            ("target-already-queued", "qq", "a", "QUEUED", 0, vec![3u8]),
+            ("other-started", "mock", "b", "DISPATCHED", 1, vec![4u8]),
+        ] {
+            sqlx::query(
+                "INSERT INTO outbound_jobs \
+                 (id, client_token_id, platform, account, idempotency_key, target, \
+                  payload_nonce, payload_ciphertext, state, attempts, next_attempt_at, \
+                  created_at, updated_at, expires_at, dispatch_token, send_started_at) \
+                 VALUES (?, 'recovery-token', ?, ?, ?, 'chat', ?, x'aa', ?, 1, 0, ?, ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(platform)
+            .bind(account)
+            .bind(id)
+            .bind(&nonce)
+            .bind(state)
+            .bind(now)
+            .bind(now)
+            .bind(now + 60_000)
+            .bind(format!("token-{id}"))
+            .bind(started)
+            .execute(&pool)
+            .await?;
+        }
+
+        let (failed, requeued) = recover_route_jobs(&pool, &RouteKey::new("qq", "a")).await?;
+        assert_eq!((failed, requeued), (1, 1));
+
+        let target: Vec<(String, String, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT state, dispatch_token, send_started_at, payload_nonce \
+             FROM outbound_jobs WHERE platform = 'qq' AND account = 'a' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(target.len(), 3);
+        let started = target
+            .iter()
+            .find(|row| row.0 == "FAILED")
+            .expect("started delivery must fail closed");
+        assert!(started.3.is_empty());
+        let unstarted = target
+            .iter()
+            .find(|row| row.3 == vec![2])
+            .expect("unstarted claim must retain ciphertext");
+        assert_eq!(unstarted.0, "QUEUED");
+        let queued = target
+            .iter()
+            .find(|row| row.3 == vec![3])
+            .expect("existing queued job must remain");
+        assert_eq!(queued.0, "QUEUED");
+        assert!(started.1.is_empty() && started.2 == 0);
+        assert!(unstarted.1.is_empty() && unstarted.2 == 0);
+        assert_eq!(queued.1, "token-target-already-queued");
+        assert_eq!(queued.2, 0);
+
+        let other: (String, String, i64, Vec<u8>) = sqlx::query_as(
+            "SELECT state, dispatch_token, send_started_at, payload_nonce \
+             FROM outbound_jobs WHERE id = 'other-started'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(other.0, "DISPATCHED");
+        assert_eq!(other.1, "token-other-started");
+        assert_eq!(other.2, 1);
+        assert_eq!(other.3, vec![4]);
+        pool.close().await;
+        Ok(())
+    }
 
     #[test]
     fn retry_delay_is_longer_than_a_slow_tick() {
@@ -993,6 +1190,7 @@ mod tests {
         state.channels.write().await.insert(
             key.clone(),
             ChannelHandle {
+                generation: 1,
                 platform: key.platform.clone(),
                 account: key.account.clone(),
                 display_name: "test".to_owned(),
@@ -1129,6 +1327,7 @@ mod tests {
             channels.insert(
                 key.clone(),
                 ChannelHandle {
+                    generation: 1,
                     platform: key.platform.clone(),
                     account: key.account.clone(),
                     display_name: "test".to_owned(),

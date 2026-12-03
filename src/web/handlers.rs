@@ -256,7 +256,7 @@ fn redirect_with_cookie(path: &str, cookie: &str) -> Result<Response, AppError> 
 }
 
 /// 写审计日志；失败只记录日志，不影响主流程。
-async fn audit(
+pub(super) async fn audit(
     state: &AppState,
     actor: &str,
     action: &str,

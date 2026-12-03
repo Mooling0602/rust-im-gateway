@@ -10,8 +10,9 @@
 //! ```
 
 mod assets;
-mod auth;
+pub(crate) mod auth;
 mod handlers;
+pub(crate) mod qq;
 mod views;
 
 use askama::Template;
@@ -40,6 +41,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/ui/logout", post(handlers::logout))
         .route("/ui/jobs", get(handlers::jobs_page))
+        .route("/ui/qq", get(qq::page))
+        .route("/ui/qq/qr/create", post(qq::qr_create))
+        .route("/ui/qq/qr/poll", post(qq::qr_poll))
+        .route("/ui/qq/manual", post(qq::manual))
+        .route("/ui/qq/revoke", post(qq::revoke))
         .route("/static/{*path}", get(assets::serve))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -66,6 +72,7 @@ pub(crate) fn header_value(value: &str) -> Result<HeaderValue, AppError> {
 
 /// 为 WebUI 响应附加基础安全响应头。
 async fn security_headers(request: Request, next: Next) -> Response {
+    let no_store = request.uri().path().starts_with("/ui/qq");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers
@@ -82,6 +89,9 @@ async fn security_headers(request: Request, next: Next) -> Response {
         .or_insert(HeaderValue::from_static(
             "default-src 'self'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'",
         ));
+    if no_store {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
 }
 

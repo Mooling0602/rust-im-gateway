@@ -10,6 +10,8 @@ pub enum AppError {
     BadRequest(String),
     #[error("forbidden")]
     Forbidden,
+    #[error("conflict")]
+    Conflict,
     #[error("too many requests")]
     TooManyRequests { retry_after: u64 },
     #[error(transparent)]
@@ -23,6 +25,7 @@ impl IntoResponse for AppError {
                 (StatusCode::BAD_REQUEST, format!("bad request: {message}"))
             }
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden".to_owned()),
+            Self::Conflict => (StatusCode::CONFLICT, "conflict".to_owned()),
             Self::TooManyRequests { .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many requests".to_owned(),

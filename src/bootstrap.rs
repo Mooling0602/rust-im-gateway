@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Arc,
     time::Duration,
 };
 
@@ -40,14 +41,26 @@ pub async fn init(config: Config) -> Result<AppState> {
     )
     .await?;
     let crypto = Crypto::load_or_create(&config.gateway)?;
-    Ok(AppState::new(config, pool, crypto))
+    let state = AppState::new(config, pool, crypto);
+    let store = db_path
+        .as_deref()
+        .map(|path| crate::credentials::CredentialStore::new(path, &db_uuid))
+        .transpose()?;
+    state.channel_manager.attach_store(store);
+    let scan_state = state.for_scan_submission();
+    state
+        .qq_login
+        .set_auto_submit(Arc::new(crate::web::qq::ScanAutoSubmitter {
+            state: scan_state,
+        }));
+    Ok(state)
 }
 
 /// 读取数据库身份；迁移 0006 保证每个库创建时写入一次。
 ///
 /// 凭据临时文件携带这个身份，收尾时用它证明文件属于本库而不是被重建前的
 /// 旧库；没有它就无法区分"本库中断的初始化"和"旧库的遗留明文"。
-async fn db_identity(pool: &SqlitePool) -> Result<String> {
+pub(crate) async fn db_identity(pool: &SqlitePool) -> Result<String> {
     sqlx::query_scalar("SELECT value FROM db_meta WHERE key = 'db_uuid'")
         .fetch_one(pool)
         .await

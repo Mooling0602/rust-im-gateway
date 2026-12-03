@@ -4,7 +4,7 @@ use anyhow::Context;
 use axum::{Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use serde_json::json;
 
-use crate::{bootstrap, channel, config::Config, gateway, state::AppState, web};
+use crate::{bootstrap, config::Config, gateway, state::AppState, web};
 
 /// 启动网关服务。
 pub async fn run(config: Config) -> anyhow::Result<()> {
@@ -30,7 +30,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {addr}"))?;
-    let supervisors = channel::start_all(&state).await?;
+    state.channel_manager.start_all(&state).await?;
     let dispatcher = gateway::spawn(state.clone());
 
     let app = app(state.clone());
@@ -50,12 +50,17 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     dispatcher.abort();
     let _ = dispatcher.await;
     state.begin_shutdown();
+    state.wait_for_session_commits().await;
+    state.qq_login.shutdown().await;
     match tokio::time::timeout(WS_CLOSE_WAIT, serve).await {
         Ok(Ok(result)) => result.context("http server")?,
         Ok(Err(join_error)) => return Err(anyhow::anyhow!("http server task: {join_error}")),
         Err(_) => tracing::warn!("http connections did not close in time; continuing shutdown"),
     }
-    channel::shutdown_all(&state, supervisors, CHANNEL_DRAIN).await;
+    state
+        .channel_manager
+        .shutdown_all(&state, CHANNEL_DRAIN)
+        .await;
     if tokio::time::timeout(POOL_CLOSE_TIMEOUT, state.pool.close())
         .await
         .is_err()

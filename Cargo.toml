@@ -16,13 +16,17 @@ anyhow = "1"
 argon2 = "0.5"
 askama = "0.16"
 async-trait = "0.1"
+aes-gcm = "0.10"
 axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
+bytes = "1"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 getrandom = "0.3"
 mime_guess = "2"
+qrcodegen = "1.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -30,13 +34,14 @@ sha2 = "0.10"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate", "macros", "json", "time"] }
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "macros", "formatting"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs", "test-util"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tungstenite = "0.29"
 uuid = { version = "1", features = ["v7", "serde"] }
+zeroize = "1"
 
 [dev-dependencies]
-tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }

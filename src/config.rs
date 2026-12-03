@@ -4,6 +4,10 @@ use anyhow::{Context, Result, bail};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use serde::{Deserialize, Serialize};
 
+pub mod qq;
+
+pub use qq::{QqEnvironment, QqOptions};
+
 /// 顶层配置，来自 TOML 文件，敏感项可用环境变量覆盖。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -76,6 +80,8 @@ pub struct WebUiConfig {
     pub session_ttl_secs: i64,
     /// 反向代理已启用 HTTPS 时设为 true。
     pub secure_cookies: bool,
+    /// 敏感 WebUI 请求的预期公开来源；不含路径，端口必须显式书写。
+    pub public_origin: Option<String>,
 }
 
 impl Default for WebUiConfig {
@@ -88,6 +94,7 @@ impl Default for WebUiConfig {
             admin_password_hash: None,
             session_ttl_secs: 86_400,
             secure_cookies: false,
+            public_origin: None,
         }
     }
 }
@@ -159,8 +166,18 @@ impl Default for ChannelConfig {
     }
 }
 
+impl ChannelConfig {
+    /// 为 QQ adapter 解析非秘密配置；错误不回显 options 中的 TOML 值。
+    pub fn qq_options(&self) -> Result<QqOptions> {
+        if self.platform != "qq" || self.adapter != "qq" {
+            bail!("qq options require platform `qq` and adapter `qq`");
+        }
+        QqOptions::from_toml(&self.options)
+    }
+}
+
 /// 当前编译进二进制的 adapter 名单；`channel::build_adapter` 必须与它保持一致，有测试守护。
-pub const KNOWN_ADAPTERS: &[&str] = &["mock"];
+pub const KNOWN_ADAPTERS: &[&str] = &["mock", "qq"];
 
 /// 平台标识只允许小写字母、数字、下划线和连字符。
 pub fn valid_platform(value: &str) -> bool {
@@ -223,6 +240,25 @@ impl Config {
         Ok(config)
     }
 
+    /// `check` 只解析静态配置，不读取任何秘密环境变量，也不联网。
+    pub fn load_for_check(path: &Path) -> Result<Self> {
+        let raw =
+            fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
+        let config: Config =
+            toml::from_str(&raw).map_err(|err| config_parse_error(path, &raw, err))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// `check` 的默认路径版本：文件缺失时使用内建默认值而不应用环境覆盖。
+    pub fn load_or_default_for_check(path: &Path) -> Result<Self> {
+        if path.exists() {
+            return Self::load_for_check(path);
+        }
+        Config::default().validate()?;
+        Ok(Config::default())
+    }
+
     fn apply_env(&mut self) {
         if let Some(value) = env_str("IM_GATEWAY_HTTP_ADDR") {
             self.server.http_addr = value;
@@ -273,6 +309,9 @@ impl Config {
         if self.gateway.max_inflight_per_client == 0 {
             bail!("gateway.max_inflight_per_client must be at least 1");
         }
+        if let Some(origin) = &self.webui.public_origin {
+            validate_public_origin(origin)?;
+        }
         validate_channel_timeout(
             "gateway.channel_init_timeout_ms",
             self.gateway.channel_init_timeout_ms,
@@ -283,6 +322,7 @@ impl Config {
         )?;
 
         let mut routes = std::collections::HashSet::new();
+        let mut platforms = std::collections::HashSet::new();
         for channel in &self.channels {
             if !valid_platform(&channel.platform) {
                 bail!(
@@ -311,6 +351,21 @@ impl Config {
                     channel.platform,
                     channel.account
                 );
+            }
+            // mock 可多账号；真实平台按 platform 唯一，与 adapter 别名无关。
+            if channel.platform != "mock" && !platforms.insert(channel.platform.as_str()) {
+                bail!(
+                    "duplicate non-mock platform `{}`: only one account is allowed per platform",
+                    channel.platform
+                );
+            }
+            if channel.adapter == "qq" {
+                if channel.platform != "qq" {
+                    bail!("channel with adapter `qq` must use platform `qq`");
+                }
+                channel.qq_options()?;
+            } else if channel.platform == "qq" {
+                bail!("channel with platform `qq` must use adapter `qq`");
             }
         }
 
@@ -341,6 +396,65 @@ impl Config {
 fn validate_channel_timeout(field: &str, value: u64) -> Result<()> {
     if !(100..=300_000).contains(&value) {
         bail!("{field} must be between 100 and 300000 milliseconds");
+    }
+    Ok(())
+}
+
+/// 只接受不带路径、查询、片段和用户信息的 HTTP(S) origin。
+fn validate_public_origin(value: &str) -> Result<()> {
+    let invalid = || anyhow::anyhow!("webui.public_origin must be an http(s) origin");
+    if value.len() > 2048 || !value.is_ascii() {
+        return Err(invalid());
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return Err(invalid());
+    };
+    if !matches!(scheme, "http" | "https") {
+        return Err(invalid());
+    }
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@', '\\'])
+        || rest.chars().any(char::is_whitespace)
+    {
+        return Err(invalid());
+    }
+    let (host, port, bracketed) = if let Some(rest) = rest.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return Err(invalid());
+        };
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or_else(invalid)?)
+        };
+        (host, port, true)
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) => (host, Some(port), false),
+            None => (rest, None, false),
+        }
+    };
+    if host.is_empty() || host.contains(['[', ']', '%']) {
+        return Err(invalid());
+    }
+    if bracketed {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid());
+        }
+    } else if !host.is_ascii()
+        || !host
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+    {
+        return Err(invalid());
+    }
+    if let Some(port) = port
+        && (port.is_empty()
+            || port.len() > 5
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || port.parse::<u16>().ok().filter(|port| *port != 0).is_none())
+    {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -396,6 +510,7 @@ impl std::fmt::Debug for WebUiConfig {
             )
             .field("session_ttl_secs", &self.session_ttl_secs)
             .field("secure_cookies", &self.secure_cookies)
+            .field("public_origin", &self.public_origin)
             .finish()
     }
 }
@@ -570,6 +685,171 @@ mod tests {
             assert!(!debug.contains(secret), "debug leaked {secret}");
         }
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn mock_allows_multiple_accounts() {
+        let mut config = Config::default();
+        let mut second = config.channels[0].clone();
+        second.account = "second-mock".to_owned();
+        config.channels.push(second);
+        config.validate().expect("mock multi-account");
+    }
+
+    #[test]
+    fn non_mock_platform_is_unique_even_with_different_accounts() {
+        let config = Config {
+            channels: vec![
+                ChannelConfig {
+                    platform: "qq".to_owned(),
+                    account: "primary".to_owned(),
+                    adapter: "qq".to_owned(),
+                    ..ChannelConfig::default()
+                },
+                ChannelConfig {
+                    platform: "qq".to_owned(),
+                    account: "secondary".to_owned(),
+                    adapter: "qq".to_owned(),
+                    ..ChannelConfig::default()
+                },
+            ],
+            ..Config::default()
+        };
+        let err = config.validate().expect_err("duplicate real platform");
+        assert!(format!("{err:#}").contains("one account is allowed per platform"));
+    }
+
+    #[test]
+    fn qq_requires_matching_platform_and_adapter() {
+        let mut config = Config::default();
+        config.channels[0].adapter = "qq".to_owned();
+        let err = config.validate().expect_err("QQ adapter on mock platform");
+        assert!(format!("{err:#}").contains("must use platform `qq`"));
+
+        config.channels[0].platform = "qq".to_owned();
+        config.channels[0].adapter = "mock".to_owned();
+        let err = config.validate().expect_err("QQ platform on mock adapter");
+        assert!(format!("{err:#}").contains("must use adapter `qq`"));
+    }
+
+    #[test]
+    fn qq_channel_options_are_typed_and_defaulted() {
+        let channel = ChannelConfig {
+            platform: "qq".to_owned(),
+            account: "official".to_owned(),
+            adapter: "qq".to_owned(),
+            ..ChannelConfig::default()
+        };
+        let options = channel.qq_options().expect("default QQ options");
+        assert_eq!(options, QqOptions::default());
+        assert_eq!(options.api_base(), qq::QQ_DEFAULT_API_BASE);
+    }
+
+    #[test]
+    fn qq_validation_errors_do_not_echo_option_values() {
+        let channel = ChannelConfig {
+            platform: "qq".to_owned(),
+            account: "official".to_owned(),
+            adapter: "qq".to_owned(),
+            options: toml::from_str::<toml::Table>(
+                "app_id = \"do not echo app id\"\napp_secret_env = \"do-not-echo-env\"",
+            )
+            .expect("options"),
+            ..ChannelConfig::default()
+        };
+        let err = channel
+            .qq_options()
+            .expect_err("invalid AppID and env name");
+        let rendered = format!("{err:#}");
+        assert!(!rendered.contains("do not echo app id"));
+        assert!(!rendered.contains("do-not-echo-env"));
+        assert!(rendered.contains("app_id"));
+    }
+
+    #[test]
+    fn public_origin_is_a_basic_http_origin() {
+        let mut config = Config::default();
+        for origin in [
+            "https://gateway.example",
+            "https://gateway.example:8443",
+            "http://127.0.0.1:7080",
+            "http://[::1]:7080",
+        ] {
+            config.webui.public_origin = Some(origin.to_owned());
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("valid public origin {origin}: {err}"));
+        }
+        for origin in [
+            "gateway.example",
+            "ftp://gateway.example",
+            "https://user@gateway.example",
+            "https://gateway.example/path",
+            "https://gateway.example?query=1",
+            "https://gateway.example#fragment",
+            "https://gateway.example:",
+            "https://gateway.example:0",
+            "https://gateway.example:99999",
+            "https://gateway.example:443:80",
+            "https://gateway.example\\@evil.example",
+        ] {
+            config.webui.public_origin = Some(origin.to_owned());
+            let err = config.validate().expect_err("invalid public origin");
+            let rendered = format!("{err:#}");
+            assert!(!rendered.contains(origin), "origin leaked: {rendered}");
+        }
+    }
+
+    #[test]
+    fn check_loading_never_applies_secret_environment_values() {
+        let path = std::env::temp_dir().join(format!("im-gateway-check-{}", uuid::Uuid::now_v7()));
+        fs::write(
+            &path,
+            "[webui]\nadmin_password = \"static-secret\"\n\n[[channels]]\n\
+             platform = \"qq\"\naccount = \"official\"\nadapter = \"qq\"\nenabled = false\n\n\
+             [channels.options]\napp_id = \"102030405060708090\"\n",
+        )
+        .expect("write check config");
+        // 子进程隔离环境修改，避免并行测试互相影响。
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "config::tests::check_load_child", "--nocapture"])
+            .env("IM_GATEWAY_CHECK_TEST_CONFIG", &path)
+            .env("IM_GATEWAY_ADMIN_PASSWORD", "check-must-not-read-this")
+            .env("IM_GATEWAY_ADMIN_PASSWORD_HASH", "check-must-not-read-this")
+            .env("IM_GATEWAY_MASTER_KEY", "check-must-not-read-this")
+            .env("IM_GATEWAY_CLIENT_TOKEN", "check-must-not-read-this")
+            .env("IM_GATEWAY_QQ_APP_SECRET", "check-must-not-read-this")
+            .output()
+            .expect("run isolated check test");
+        fs::remove_file(&path).expect("remove check config");
+        assert!(
+            output.status.success(),
+            "isolated check failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("check-must-not-read-this"));
+    }
+
+    #[test]
+    fn check_load_child() {
+        if std::env::var_os("IM_GATEWAY_CHECK_TEST_CONFIG").is_none() {
+            return;
+        }
+        let path_value = std::env::var_os("IM_GATEWAY_CHECK_TEST_CONFIG").expect("test config");
+        let path = Path::new(path_value.to_str().expect("UTF-8 test config path"));
+        let loaded = Config::load_for_check(path).expect("offline check load");
+        assert_eq!(
+            loaded.webui.admin_password.as_deref(),
+            Some("static-secret")
+        );
+        assert!(loaded.webui.admin_password_hash.is_none());
+        assert!(loaded.gateway.master_key.is_none());
+        assert!(loaded.gateway.bootstrap_client_token.is_none());
+
+        let rendered = toml::to_string_pretty(&loaded.redacted()).expect("redacted check");
+        assert!(!rendered.contains("check-must-not-read-this"));
+        assert!(!rendered.contains("static-secret"));
+        assert!(!rendered.contains("102030405060708090"));
     }
 
     #[test]

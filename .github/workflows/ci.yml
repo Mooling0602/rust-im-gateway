@@ -50,6 +50,9 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      - name: Test WebUI scripts
+        run: node --test tests/frontend/*.test.mjs
+
       - name: Build release binary
         run: cargo build --release --locked --bin im-gateway
 

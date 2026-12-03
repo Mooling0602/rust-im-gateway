@@ -141,3 +141,56 @@ pub struct JobsTemplate {
     pub jobs: Vec<JobRow>,
     pub has_jobs: bool,
 }
+
+/// HTML 回退客户端的扫码快照；布尔字段避免模板承担状态机判断。
+pub struct QrTemplateSnapshot {
+    pub status: &'static str,
+    pub qr_data_url: String,
+    pub saving: bool,
+    pub error: &'static str,
+    pub has_error: bool,
+    pub can_retry: bool,
+    pub can_recreate: bool,
+}
+
+impl From<crate::qq::login::QrTaskView> for QrTemplateSnapshot {
+    fn from(qr: crate::qq::login::QrTaskView) -> Self {
+        let has_error = qr.error.is_some();
+        Self {
+            status: qr.status.as_str(),
+            qr_data_url: qr.qr_data_url,
+            saving: qr.saving,
+            error: qr.error.unwrap_or(""),
+            has_error,
+            can_retry: has_error && qr.error_retryable && !qr.saving,
+            can_recreate: matches!(
+                qr.status,
+                crate::qq::login::QrStatus::Failed | crate::qq::login::QrStatus::Expired
+            ) || (has_error && !qr.saving),
+        }
+    }
+}
+
+/// QQ 单账号管理页；HTML 回退客户端可读取完整扫码快照。
+#[derive(Template)]
+#[template(path = "qq.html")]
+pub struct QqTemplate {
+    pub ctx: PageContext,
+    pub configured: bool,
+    pub account: String,
+    pub state: String,
+    pub badge: &'static str,
+    pub app_id: Option<String>,
+    pub source: String,
+    pub revision: u64,
+    pub bound: bool,
+    pub disabled: bool,
+    pub last_error: String,
+    pub qr: Option<QrTemplateSnapshot>,
+    pub credential_store_configured: bool,
+    pub manual_csrf: String,
+    pub qr_create_csrf: String,
+    pub qr_submit_csrf: String,
+    pub qr_poll_csrf: String,
+    pub revoke_csrf: String,
+}

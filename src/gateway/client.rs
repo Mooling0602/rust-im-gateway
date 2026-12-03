@@ -379,6 +379,11 @@ async fn message_send(
             "target exceeds {MAX_TARGET_CHARS} characters"
         )));
     }
+    if platform == "qq" {
+        crate::qq::targets::parse_target(&target).map_err(|_| {
+            ProtocolError::invalid("QQ target must be c2c:<openid> or group:<openid>")
+        })?;
+    }
     let text = params
         .get("content")
         .and_then(|content| content.get("text"))

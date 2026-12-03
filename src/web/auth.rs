@@ -34,6 +34,8 @@ pub struct Session {
     pub admin_user: String,
     /// 表单 CSRF 令牌。
     pub csrf_token: String,
+    /// 会话绝对过期时间；后台扫码提交不得晚于该时间取得提交权。
+    pub expires_at_ms: i64,
 }
 
 /// 校验管理员用户名与密码。
@@ -117,6 +119,7 @@ pub async fn create_session(
             id,
             admin_user: admin_user.to_owned(),
             csrf_token,
+            expires_at_ms: expires_at,
         },
     ))
 }
@@ -150,22 +153,205 @@ pub async fn current_session(
         id,
         admin_user: row.get("admin_user"),
         csrf_token: row.get("csrf_token"),
+        expires_at_ms: expires_at,
+    }))
+}
+
+/// 管理提交临界区按会话 ID 复核存在、未过期且 CSRF 未变化。
+pub async fn session_active_by_id(
+    state: &AppState,
+    session_id: &str,
+    csrf_token: &str,
+) -> Result<bool, AppError> {
+    session_active_in_pool(&state.pool, session_id, csrf_token).await
+}
+
+/// 在调用方持有的管理临界区内复核会话；不能拆成先查再登记。
+pub(crate) async fn session_active_in_pool(
+    pool: &sqlx::SqlitePool,
+    session_id: &str,
+    csrf_token: &str,
+) -> Result<bool, AppError> {
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT csrf_token, expires_at FROM admin_sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await
+            .web()?;
+    Ok(row.is_some_and(|(stored_csrf, expires_at)| {
+        expires_at > now_ms() && ct_eq(stored_csrf.as_bytes(), csrf_token.as_bytes())
+    }))
+}
+
+/// 后台能力只保存 CSRF 摘要；核对时重新计算数据库中的原始令牌。
+pub async fn session_active_by_id_fingerprint(
+    state: &AppState,
+    session_id: &str,
+    csrf_fingerprint: &str,
+) -> Result<bool, AppError> {
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT csrf_token, expires_at FROM admin_sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&state.pool)
+            .await
+            .web()?;
+    Ok(row.is_some_and(|(stored_csrf, expires_at)| {
+        expires_at > now_ms()
+            && ct_eq(
+                sha256_hex(&stored_csrf).as_bytes(),
+                csrf_fingerprint.as_bytes(),
+            )
     }))
 }
 
 /// 删除会话（退出登录）。
 pub async fn destroy_session(state: &AppState, session_id: &str) -> Result<(), AppError> {
+    // 删除要么先于提交校验，要么等原子 rename 完成，不能插入校验与提交之间。
+    let _commit_guard = state.session_commit_gate.write().await;
     sqlx::query("DELETE FROM admin_sessions WHERE id = ?")
         .bind(session_id)
         .execute(&state.pool)
         .await
         .web()?;
+    // 必须在释放提交写锁前取消任务，否则后台提交可能在删除后、调用方取消前取得读锁。
+    state.qq_login.cancel_session(session_id).await;
     Ok(())
 }
 
 /// 常量时间比较表单 CSRF 令牌，避免时序侧信道。
 pub fn verify_csrf(session: &Session, submitted: &str) -> bool {
     ct_eq(session.csrf_token.as_bytes(), submitted.trim().as_bytes())
+}
+
+/// 从会话 CSRF 派生动作绑定令牌；动作名是公开常量，不包含用户输入。
+pub fn action_csrf(session: &Session, action: &str) -> String {
+    sha256_hex(&format!("{}:{action}", session.csrf_token))
+}
+
+/// 常量时间校验动作绑定 CSRF，防止把其他表单的令牌用于换绑或撤销。
+pub fn verify_action_csrf(session: &Session, action: &str, submitted: &str) -> bool {
+    ct_eq(
+        action_csrf(session, action).as_bytes(),
+        submitted.trim().as_bytes(),
+    )
+}
+
+/// 敏感操作的严格来源校验：唯一非 null Origin，规范化 scheme/host/port。
+pub fn sensitive_origin(webui: &WebUiConfig, headers: &HeaderMap) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return false;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    if origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some(actual) = NormalizedOrigin::parse(origin) else {
+        return false;
+    };
+    let expected = match &webui.public_origin {
+        Some(value) => NormalizedOrigin::parse(value),
+        None => {
+            let mut hosts = headers.get_all(header::HOST).iter();
+            let host = hosts.next().and_then(|value| value.to_str().ok());
+            if hosts.next().is_some() {
+                return false;
+            }
+            let Some(host) = host else {
+                return false;
+            };
+            let scheme = if webui.secure_cookies {
+                "https"
+            } else {
+                "http"
+            };
+            NormalizedOrigin::parse(&format!("{scheme}://{host}"))
+        }
+    };
+    let Some(expected) = expected else {
+        return false;
+    };
+    if expected.scheme == "http" && !expected.is_loopback() {
+        return false;
+    }
+    actual == expected
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NormalizedOrigin {
+    scheme: &'static str,
+    host: String,
+    port: Option<u16>,
+}
+
+impl NormalizedOrigin {
+    fn parse(value: &str) -> Option<Self> {
+        if value.len() > 2048 || !value.is_ascii() {
+            return None;
+        }
+        let (scheme, rest) = value.split_once("://")?;
+        let scheme = match scheme {
+            value if value.eq_ignore_ascii_case("https") => "https",
+            value if value.eq_ignore_ascii_case("http") => "http",
+            _ => return None,
+        };
+        if rest.is_empty()
+            || rest.contains(['/', '?', '#', '@', '\\'])
+            || rest.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        let (host, port) = if let Some(rest) = rest.strip_prefix('[') {
+            let (host, suffix) = rest.split_once(']')?;
+            if !suffix.is_empty() && !suffix.starts_with(':') {
+                return None;
+            }
+            let port = suffix.strip_prefix(':');
+            (host.parse::<std::net::Ipv6Addr>().ok()?.to_string(), port)
+        } else {
+            match rest.rsplit_once(':') {
+                Some((host, port)) => (host.to_owned(), Some(port)),
+                None => (rest.to_owned(), None),
+            }
+        };
+        if host.is_empty() || host.contains(['[', ']', '%']) {
+            return None;
+        }
+        if host.contains(':') {
+            if host.parse::<std::net::Ipv6Addr>().is_err() {
+                return None;
+            }
+        } else if !host
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+        {
+            return None;
+        }
+        let port = match port {
+            Some("") => return None,
+            Some(port) => Some(port.parse::<u16>().ok().filter(|port| *port != 0)?),
+            None => None,
+        };
+        let port = port.filter(|port| !matches!((scheme, *port), ("http", 80) | ("https", 443)));
+        Some(Self {
+            scheme,
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+
+    fn is_loopback(&self) -> bool {
+        self.host.eq_ignore_ascii_case("localhost")
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
 }
 
 /// 生成登录成功后的 `Set-Cookie` 值。
@@ -343,5 +529,43 @@ mod tests {
     #[test]
     fn missing_origin_is_allowed() {
         assert!(same_origin(&headers(None, "127.0.0.1:7081")));
+    }
+
+    #[test]
+    fn sensitive_origin_accepts_ipv6_loopback_and_normalizes_equivalent_forms() {
+        let webui = WebUiConfig {
+            public_origin: None,
+            secure_cookies: false,
+            ..WebUiConfig::default()
+        };
+        for (origin, host) in [
+            ("http://[0:0:0:0:0:0:0:1]:7081", "[::1]:7081"),
+            ("http://[::1]:7081", "[0:0:0:0:0:0:0:1]:7081"),
+        ] {
+            assert!(
+                sensitive_origin(&webui, &headers(Some(origin), host)),
+                "{origin}"
+            );
+        }
+        assert!(!sensitive_origin(
+            &webui,
+            &headers(Some("http://[::1]:7081"), "[::1]:7082")
+        ));
+        assert!(!sensitive_origin(
+            &webui,
+            &headers(Some("http://[::2]:7081"), "[::2]:7081")
+        ));
+        for origin in [
+            "http://[::1]",
+            "http://[::1]:",
+            "http://[::1]:0",
+            "http://[::1]:99999",
+            "http://[::1%25lo0]:7081",
+        ] {
+            assert!(
+                !sensitive_origin(&webui, &headers(Some(origin), "[::1]:7081")),
+                "{origin}"
+            );
+        }
     }
 }
